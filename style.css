@@ -162,3 +162,11 @@ h1, h2, h3, .font-heading {
   color: white;
   border-color: #222E40;
 }
+
+/* ===== Só no site de TESTE ===== */
+.tile:not([data-goto="processos"]) { display: none !important; }
+.stat-card, #summary-fsa-card { display: none !important; }
+#teste-banner {
+  position: sticky; top: 0; z-index: 60; background: #b45309; color: #fff;
+  text-align: center; font-size: 0.8rem; font-weight: 600; padding: 0.35rem 0.5rem; letter-spacing: 0.02em;
+}
