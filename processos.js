@@ -182,7 +182,7 @@
   // --------------------------------------------------------------------------
 
   function fetchOpenActs() {
-    return fetchAll(() => db.from("process_activities").select("id,process_id,kind,title,due_date,status,responsible_id").neq("status", "concluida").order("due_date").order("id"));
+    return fetchAll(() => db.from("process_activities").select("id,process_id,kind,title,due_date,status,responsible_id").in("status", ["a_fazer", "em_andamento"]).order("due_date").order("id"));
   }
 
   async function loadOpenActs() {
@@ -285,7 +285,8 @@
     evento: { label: "Evento", done: "Evento concluído", badge: "bg-sky-50 text-sky-700 border-sky-200" },
     tarefa: { label: "Tarefa", done: "Tarefa concluída", badge: "bg-slate-50 text-slate-700 border-slate-200" },
   };
-  const ACT_STATUS = { a_fazer: "A fazer", em_andamento: "Em andamento", concluida: "Concluída" };
+  const ACT_STATUS = { a_fazer: "A fazer", em_andamento: "Em andamento", concluida: "Concluída", cancelada: "Cancelada" };
+  const PRIORITIES = { alta: "Alta", media: "Média", baixa: "Baixa" };
   const HIST_KINDS = { andamento: "Andamento", nota: "Anotação", publicacao: "Publicação", atividade: "Atividade" };
   const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
 
@@ -748,13 +749,17 @@
   // Atividade: formulário (criar / editar)
   // --------------------------------------------------------------------------
 
-  function openActForm(id, kind) {
+  // ctx (opcional): { ctx: "agenda", processId, act, date } quando aberto fora da tela do processo.
+  function openActForm(id, kind, ctx) {
+    const where = ctx?.ctx || "detail";
+    const pid = ctx && "processId" in ctx ? ctx.processId : st.openId;
+    const extra = { after: ctx?.after || null, procTitle: ctx?.procTitle || "", backTo: ctx?.backTo || null };
     if (id == null) {
-      st.amodal = { id: null, draft: { kind: kind || "tarefa", title: "", due_date: todayISO(), due_time: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "" }, error: null };
+      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "" }, error: null };
     } else {
-      const a = st.detail.activities.find((x) => x.id === id);
+      const a = ctx?.act || st.detail?.activities.find((x) => x.id === id);
       if (!a) return;
-      st.amodal = { id, draft: { ...a, due_time: a.due_time ? String(a.due_time).slice(0, 5) : "", participants: a.participants || [] }, created_by: a.created_by, error: null };
+      st.amodal = { id, ctx: where, process_id: a.process_id, prev: a, ...extra, draft: { ...a, due_time: a.due_time ? String(a.due_time).slice(0, 5) : "", end_time: a.end_time ? String(a.end_time).slice(0, 5) : "", end_date: a.end_date || "", priority: a.priority || "", participants: a.participants || [] }, created_by: a.created_by, error: null };
     }
     renderActModal();
   }
@@ -774,9 +779,13 @@
           <div class="grid sm:grid-cols-2 gap-3">
             ${fld("Tipo", `<select id="af-kind" class="${INPUT} mt-1">${Object.entries(ACT_KINDS).map(([key, v]) => `<option value="${key}" ${d.kind === key ? "selected" : ""}>${v.label}</option>`).join("")}</select>`)}
             ${fld(m.id == null ? "Situação" : "Situação", `<select id="af-status" class="${INPUT} mt-1">${Object.entries(ACT_STATUS).map(([key, l]) => `<option value="${key}" ${d.status === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
-            ${fld("Título", `<input id="af-title" type="text" maxlength="300" value="${esc(d.title)}" placeholder="Ex.: Decisão — prazo para recurso" class="${INPUT} mt-1" />`, "sm:col-span-2")}
+            ${m.ctx !== "detail" ? `<p class="sm:col-span-2 text-sm text-brand-slate">${m.process_id ? `Processo ou caso: <span class="font-medium text-brand-navy">${esc(m.procTitle || "—")}</span> <button type="button" data-proc="act-open-proc" class="underline ml-1">Abrir</button>` : "Atividade avulsa (sem processo)."}</p>` : ""}
+            ${fld("Título", `<input id="af-title" type="text" maxlength="1000" value="${esc(d.title)}" placeholder="Ex.: Decisão — prazo para recurso" class="${INPUT} mt-1" />`, "sm:col-span-2")}
             ${fld("Data", `<input id="af-date" type="date" value="${esc(d.due_date || "")}" class="${INPUT} mt-1" />`)}
             <div data-af-extra class="${extra}">${fld("Hora (opcional)", `<input id="af-time" type="time" value="${esc(d.due_time || "")}" class="${INPUT} mt-1" />`)}</div>
+            <div data-af-extra class="${extra}">${fld("Hora final (opcional)", `<input id="af-etime" type="time" value="${esc(d.end_time || "")}" class="${INPUT} mt-1" />`)}</div>
+            <div data-af-extra class="${extra}">${fld("Termina em (vários dias)", `<input id="af-end" type="date" value="${esc(d.end_date || "")}" class="${INPUT} mt-1" />`)}</div>
+            ${fld("Prioridade", `<select id="af-prio" class="${INPUT} mt-1"><option value=""></option>${Object.entries(PRIORITIES).map(([key, l]) => `<option value="${key}" ${d.priority === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
             ${fld("Alerta (dias antes)", `<input id="af-alert" type="number" min="0" max="365" value="${esc(d.alert_days || 0)}" class="${INPUT} mt-1" />`)}
             ${fld("Responsável", `<select id="af-resp" class="${INPUT} mt-1">${respOpts}</select>`)}
             <div data-af-extra class="sm:col-span-2 ${extra}">${fld("Local ou link (opcional)", `<input id="af-loc" type="text" maxlength="300" value="${esc(d.location || "")}" class="${INPUT} mt-1" />`)}</div>
@@ -793,9 +802,49 @@
       </div>`;
   }
 
+  // O formulário de atividade vive num contêiner global, para abrir tanto no processo quanto na Agenda e no Meu dia.
+  function wireActModal(host) {
+    if (host.dataset.wired) return;
+    host.dataset.wired = "1";
+    host.addEventListener("change", (e) => {
+      if (e.target.id === "af-kind") {
+        const k = ACT_KINDS[e.target.value] || ACT_KINDS.tarefa;
+        const h = $("af-heading");
+        if (h) h.textContent = k.label.toLowerCase();
+        host.querySelectorAll("[data-af-extra]").forEach((x) => x.classList.toggle("hidden", e.target.value === "prazo"));
+      }
+    });
+    host.addEventListener("click", (e) => {
+      const t = e.target;
+      const act = t.closest("[data-proc]");
+      if (!act) return;
+      switch (act.dataset.proc) {
+        case "act-save": return void saveActivity();
+        case "act-cancel": st.amodal = null; return renderActModal();
+        case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
+        case "act-delete": return void deleteActivity();
+        case "act-open-proc": {
+          const m = st.amodal;
+          if (!m || !m.process_id) return;
+          const pid = m.process_id;
+          const back = m.backTo;
+          st.amodal = null;
+          renderActModal();
+          return void openFromHome(pid, null, null, back || "home");
+        }
+      }
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.amodal) { st.amodal = null; renderActModal(); } });
+  }
+
   function renderActModal() {
-    const host = $("proc-amodal");
-    if (!host) return;
+    let host = $("act-modal-host");
+    if (!host) {
+      host = document.createElement("div");
+      host.id = "act-modal-host";
+      document.body.appendChild(host);
+    }
+    wireActModal(host);
     host.innerHTML = st.amodal ? actModalHtml() : "";
     if (st.amodal) $("af-title")?.focus();
   }
@@ -810,9 +859,14 @@
     const resp = v("af-resp") || null;
     const participants = [...document.querySelectorAll("[data-af-part]")].filter((c) => c.checked).map((c) => c.dataset.afPart).filter((id) => id !== resp);
     const alert = Math.max(0, Math.min(365, parseInt(v("af-alert"), 10) || 0));
+    const endDate = kind === "prazo" ? "" : v("af-end");
+    if (endDate && endDate < v("af-date")) return { error: "A data final não pode ser antes da data inicial." };
     return {
       row: {
         kind, title, due_date: v("af-date"),
+        priority: nul(v("af-prio")),
+        end_date: nul(endDate),
+        end_time: kind === "prazo" ? null : nul(v("af-etime")),
         due_time: kind === "prazo" ? null : nul(v("af-time")),
         location: kind === "prazo" ? null : nul(v("af-loc")),
         alert_days: alert, status: v("af-status") || "a_fazer",
@@ -1095,10 +1149,12 @@
   }
 
   // Concluir uma atividade deixa um registro no histórico, como no Astrea.
-  async function logCompletion(a) {
+  async function logCompletion(a, pid) {
+    pid = pid === undefined ? st.openId : pid;
+    if (!pid) return; // atividade avulsa: não há histórico para registrar
     const label = (ACT_KINDS[a.kind] || ACT_KINDS.tarefa).done;
     const { error } = await db.from("process_history").insert({
-      process_id: st.openId,
+      process_id: pid,
       occurred_on: todayISO(),
       kind: "atividade",
       body: `${label} (${personName(currentUser?.id) || "—"}) | ${a.title}`,
@@ -1114,7 +1170,7 @@
     if (btn) btn.disabled = true;
     try {
       const row = r.row;
-      const prev = m.id == null ? null : st.detail.activities.find((x) => x.id === m.id);
+      const prev = m.id == null ? null : (m.prev || st.detail?.activities.find((x) => x.id === m.id));
       const wasDone = prev?.status === "concluida";
       if (row.status === "concluida") {
         row.completed_at = wasDone ? prev.completed_at : new Date().toISOString();
@@ -1124,15 +1180,16 @@
         row.completed_by = null;
       }
       if (m.id == null) {
-        const { error } = await db.from("process_activities").insert({ ...row, process_id: st.openId });
+        const { error } = await db.from("process_activities").insert({ ...row, process_id: m.process_id });
         if (error) throw error;
       } else {
         const { error } = await db.from("process_activities").update(row).eq("id", m.id);
         if (error) throw error;
       }
-      if (row.status === "concluida" && !wasDone) await logCompletion(row);
+      if (row.status === "concluida" && !wasDone) await logCompletion(row, m.process_id);
       st.amodal = null;
       renderActModal();
+      if (m.after) { await m.after(); return; }
       await refreshDetail();
       flash("Atividade salva.");
     } catch (e) {
@@ -1172,6 +1229,7 @@
       if (error) throw error;
       st.amodal = null;
       renderActModal();
+      if (m.after) { await m.after(); return; }
       await refreshDetail();
       flash("Atividade apagada.");
     } catch (e) {
@@ -1260,7 +1318,7 @@
       const f = st.folders.find((x) => String(x.id) === prev.folderId);
       return "Voltar à pasta" + (f ? " " + f.name : "");
     }
-    if (!prev && st.fromHome) return st.fromHome === "timesheet" ? "Voltar ao Timesheet" : "Voltar ao Meu dia";
+    if (!prev && st.fromHome) return st.fromHome === "timesheet" ? "Voltar ao Timesheet" : st.fromHome === "agenda" ? "Voltar à Agenda" : "Voltar ao Meu dia";
     return "Voltar à lista";
   }
 
@@ -1364,12 +1422,6 @@
       }
     });
     root.addEventListener("change", (e) => {
-      if (e.target.id === "af-kind") {
-        const k = ACT_KINDS[e.target.value] || ACT_KINDS.tarefa;
-        const h = $("af-heading");
-        if (h) h.textContent = k.label.toLowerCase();
-        document.querySelectorAll("[data-af-extra]").forEach((x) => x.classList.toggle("hidden", e.target.value === "prazo"));
-      }
       if (e.target.id === "proc-fstatus") { st.fStatus = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-fkind") { st.fKind = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-ffolder") { st.fFolder = e.target.value; st.page = 0; render(); }
@@ -1431,10 +1483,6 @@
         }
         case "add-history": return void addHistory();
         case "hist-more": st.hShown += 100; return renderHistList();
-        case "act-save": return void saveActivity();
-        case "act-cancel": st.amodal = null; return renderActModal();
-        case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
-        case "act-delete": return void deleteActivity();
         case "ts-add": return void addTimesheet();
         case "add-hist-menu": st.tab = "historico"; render(); return void $("proc-h-body")?.focus();
         case "add-ts-menu": st.tab = "timesheet"; render(); return void $("ts-dur")?.focus();
@@ -1469,7 +1517,7 @@
   function ensureWired() {
     const root = $("proc-root");
     if (!root || st.wired) return;
-    root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div><div id="proc-amodal"></div>`;
+    root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div>`;
     wire(root);
     st.wired = true;
   }
@@ -1525,7 +1573,7 @@
 
   async function procTitles(ids) {
     const out = new Map();
-    const uniq = [...new Set(ids)];
+    const uniq = [...new Set(ids.filter((x) => x != null))];
     for (let i = 0; i < uniq.length; i += 150) {
       const { data, error } = await db.from("processes").select("id,title,cnj_number").in("id", uniq.slice(i, i + 150));
       if (error) throw error;
@@ -1539,8 +1587,8 @@
     const [acts, ts] = await Promise.all([
       fetchAll(() =>
         db.from("process_activities")
-          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants")
-          .neq("status", "concluida")
+          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants,context_label")
+          .in("status", ["a_fazer", "em_andamento"])
           .or(`responsible_id.eq.${uid},participants.cs.{${uid}}`)
           .order("due_date").order("id")
       ),
@@ -1563,7 +1611,7 @@
 
   function mdRow(a) {
     const p = md.procs.get(a.process_id);
-    const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : "";
+    const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || (a.process_id ? "" : "Sem processo");
     return `<li class="md-row">
       <button type="button" data-md-done="${a.id}" class="md-ck" aria-label="Marcar como concluída" title="Marcar como concluída"></button>
       <div class="min-w-0 cursor-pointer" data-md-open="${a.id}">
@@ -1659,8 +1707,10 @@
       const { error } = await db.from("process_activities").update({ status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }).eq("id", id);
       if (error) throw error;
       const label = (ACT_KINDS[a.kind] || ACT_KINDS.tarefa).done;
-      const h = await db.from("process_history").insert({ process_id: a.process_id, occurred_on: todayISO(), kind: "atividade", body: `${label} (${currentProfile?.full_name || "—"}) | ${a.title}` });
-      if (h.error) throw h.error;
+      if (a.process_id) {
+        const h = await db.from("process_history").insert({ process_id: a.process_id, occurred_on: todayISO(), kind: "atividade", body: `${label} (${currentProfile?.full_name || "—"}) | ${a.title}` });
+        if (h.error) throw h.error;
+      }
       md.acts = md.acts.filter((x) => x.id !== id);
       mdPaint();
     } catch (e) {
@@ -1703,8 +1753,8 @@
       <span class="block text-xs text-brand-slate">${esc(r.cnj_number || KINDS[r.kind] || "")}${r.client_name ? " · " + esc(r.client_name) : ""}</span></button></li>`).join("");
   }
 
-  async function openPicker(kind) {
-    md.picker = { kind, q: "" };
+  async function openPicker(kind, opts) {
+    md.picker = { kind, q: "", allowNone: !!opts?.allowNone, onPick: opts?.onPick || null };
     const host = $("home-picker");
     if (!host) return;
     const title = kind === "ts" ? "Lançar horas em qual processo ou caso?" : "Em qual processo ou caso?";
@@ -1714,7 +1764,7 @@
           <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${esc(title)}</h3>
           <input id="md-pick-q" type="search" placeholder="Buscar por nome, número ou cliente" class="${INPUT}" autocomplete="off" />
           <ul id="md-pick-list" class="mt-2 max-h-72 overflow-y-auto">${st.loaded ? pickerListHtml() : `<li class="text-sm text-brand-slate py-2">Carregando…</li>`}</ul>
-          <div class="mt-3"><button type="button" data-md-pick-close="1" class="text-sm text-brand-slate underline">Cancelar</button></div>
+          <div class="mt-3 flex items-center gap-4">${md.picker.allowNone ? `<button type="button" data-md-pick-none="1" class="text-sm text-brand-navy underline">Atividade avulsa (sem processo)</button>` : ""}<button type="button" data-md-pick-close="1" class="text-sm text-brand-slate underline">Cancelar</button></div>
         </div>
       </div>`;
     $("md-pick-q")?.focus();
@@ -1743,11 +1793,18 @@
     });
     host.addEventListener("click", (e) => {
       const t = e.target;
+      if (t.closest("[data-md-pick-none]") && md.picker?.onPick) {
+        const cb = md.picker.onPick;
+        closePicker();
+        return void cb(null);
+      }
       const pick = t.closest("[data-md-pick]");
       if (pick && md.picker) {
         const kind = md.picker.kind;
         const from = md.picker.from;
+        const cb = md.picker.onPick;
         closePicker();
+        if (cb) return void cb(Number(pick.dataset.mdPick));
         return void openFromHome(Number(pick.dataset.mdPick), kind, null, from);
       }
       if (t.closest("[data-md-pick-close]") || t.dataset.mdPickBackdrop) closePicker();
@@ -1768,7 +1825,9 @@
       const op = t.closest("[data-md-open]");
       if (op) {
         const a = md.acts.find((x) => x.id === Number(op.dataset.mdOpen));
-        if (a) openFromHome(a.process_id, null, a.id);
+        if (!a) return;
+        if (a.process_id) return void openFromHome(a.process_id, null, a.id);
+        openAvulsa(a, () => renderMeuDia(), "home");
       }
     });
   }
@@ -1868,6 +1927,439 @@
     }
   }
 
+  // --------------------------------------------------------------------------
+  // Agenda: visões em lista, por dia, por semana e por mês, com os filtros do Astrea
+  // --------------------------------------------------------------------------
+
+  const AG_COLS = "id,process_id,kind,title,due_date,due_time,end_date,end_time,status,priority,alert_days,location,notes,responsible_id,participants,created_by,tags,responsible_label,context_label,completed_at,completed_by";
+  const AG_STATUS = { open: "Em aberto", done: "Concluídas", cancel: "Canceladas", all: "Todas" };
+  const AG_ATTRIB = { resp: "Responsáveis", env: "Envolvidos", criou: "Quem criou" };
+  const AG_PERIOD = { next30: "Atrasadas e próximos 30 dias", today: "Hoje", week: "Esta semana", month: "Este mês", all: "Todas as datas", custom: "Escolher datas…" };
+  const AG_VIEWS = { list: "Em lista", day: "Por dia", week: "Por semana", month: "Por mês" };
+  const ag = {
+    view: "list", anchor: todayISO(), attrib: "resp", people: undefined, kinds: new Set(), status: "open", tag: "", q: "",
+    period: "next30", from: "", to: "", acts: [], procs: new Map(), summary: null, loaded: false, token: 0, wired: false, pop: null, shown: 150,
+  };
+
+  async function ensurePeople() {
+    if (st.people.length) return;
+    const { data, error } = await sb.from("profiles").select("id,full_name").order("full_name");
+    if (error) throw error;
+    st.people = data || [];
+  }
+
+  // Abre uma atividade que não pertence a nenhum processo (avulsa).
+  async function openAvulsa(a, after, backTo) {
+    try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir a atividade: " + (e.message || e)); }
+    openActForm(a.id, null, { ctx: "agenda", act: a, after, backTo, procTitle: "" });
+  }
+
+  const isoAdd = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return toISODate(d); };
+  const mondayOf = (iso) => toISODate(getMondayOfWeek(new Date(iso + "T00:00:00")));
+  const monthStart = (iso) => iso.slice(0, 8) + "01";
+  const monthEnd = (iso) => toISODate(new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0));
+  const actLast = (a) => (a.end_date && a.end_date > a.due_date ? a.end_date : a.due_date);
+  const longDate = (iso) => new Date(iso + "T00:00:00").toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long", year: "numeric" });
+
+  function agPeopleSet() {
+    if (ag.people === undefined) ag.people = new Set(currentUser?.id ? [currentUser.id] : []);
+    return ag.people;
+  }
+
+  function agRange() {
+    const t = todayISO();
+    if (ag.view === "day") return [ag.anchor, ag.anchor];
+    if (ag.view === "week") { const m = mondayOf(ag.anchor); return [m, isoAdd(m, 6)]; }
+    if (ag.view === "month") return [mondayOf(monthStart(ag.anchor)), isoAdd(mondayOf(monthEnd(ag.anchor)), 6)];
+    switch (ag.period) {
+      case "today": return [t, t];
+      case "week": { const m = mondayOf(t); return [m, isoAdd(m, 6)]; }
+      case "month": return [monthStart(t), monthEnd(t)];
+      case "all": return [null, null];
+      case "custom": return [ag.from || null, ag.to || null];
+      default: return [ag.status === "open" ? null : isoAdd(t, -30), isoAdd(t, 30)];
+    }
+  }
+
+  async function agLoad() {
+    const [from, to] = agRange();
+    const acts = await fetchAll(() => {
+      let q = db.from("process_activities").select(AG_COLS);
+      if (ag.status === "open") q = q.in("status", ["a_fazer", "em_andamento"]);
+      else if (ag.status === "done") q = q.eq("status", "concluida");
+      else if (ag.status === "cancel") q = q.eq("status", "cancelada");
+      if (to) q = q.lte("due_date", to);
+      if (from) q = q.or(`due_date.gte.${from},end_date.gte.${from}`);
+      return q.order("due_date").order("id");
+    });
+    const missing = [...new Set(acts.map((a) => a.process_id).filter((id) => id != null && !ag.procs.has(id)))];
+    if (missing.length) (await procTitles(missing)).forEach((p, id) => ag.procs.set(id, p));
+    ag.acts = acts;
+    ag.loaded = true;
+  }
+
+  async function agLoadSummary() {
+    const t = todayISO();
+    const open = ["a_fazer", "em_andamento"];
+    const cnt = async (q) => { const r = await q; if (r.error) throw r.error; return r.count || 0; };
+    const base = () => db.from("process_activities").select("id", { count: "exact", head: true });
+    const [done, today, late] = await Promise.all([
+      cnt(base().eq("status", "concluida").gte("completed_at", new Date(t + "T00:00:00").toISOString())),
+      cnt(base().in("status", open).eq("due_date", t)),
+      cnt(base().in("status", open).lt("due_date", t)),
+    ]);
+    ag.summary = { done, today, late };
+  }
+
+  function agFiltered() {
+    agPeopleSet();
+    const sel = ag.people; // null = todo o escritório
+    const words = norm(ag.q).split(/\s+/).filter(Boolean);
+    const out = ag.acts.filter((a) => {
+      if (ag.kinds.size && !ag.kinds.has(a.kind)) return false;
+      if (ag.tag && !(a.tags || []).includes(ag.tag)) return false;
+      if (sel) {
+        let ok;
+        if (ag.attrib === "resp") ok = a.responsible_id ? sel.has(a.responsible_id) : sel.has("none");
+        else if (ag.attrib === "env") ok = (a.participants || []).length ? a.participants.some((id) => sel.has(id)) : sel.has("none");
+        else ok = a.created_by ? sel.has(a.created_by) : sel.has("none");
+        if (!ok) return false;
+      }
+      if (words.length) {
+        const p = ag.procs.get(a.process_id);
+        const hay = norm(`${a.title} ${p?.title || ""} ${p?.cnj_number || ""} ${a.context_label || ""} ${a.responsible_label || ""} ${(a.tags || []).join(" ")}`);
+        if (!words.every((w) => hay.includes(w))) return false;
+      }
+      return true;
+    });
+    const tkey = (a) => (a.due_time ? String(a.due_time).slice(0, 5) : "");
+    return out.sort((a, b) => (a.due_date < b.due_date ? -1 : a.due_date > b.due_date ? 1 : tkey(a) < tkey(b) ? -1 : tkey(a) > tkey(b) ? 1 : a.id - b.id));
+  }
+
+  function agAvatars(a) {
+    const uniq = [...new Set([a.responsible_id, ...(a.participants || [])].filter(Boolean))];
+    const av = uniq.slice(0, 3).map((id, i) => `<span class="ag-av ${i === 0 && id === a.responsible_id ? "is-resp" : ""}" title="${esc(personName(id) || "—")}${id === a.responsible_id ? " (responsável)" : ""}">${esc(initials(personName(id)) || "?")}</span>`).join("");
+    const more = uniq.length > 3 ? `<span class="ag-av">+${uniq.length - 3}</span>` : "";
+    const lab = !a.responsible_id && a.responsible_label ? `<span class="text-xs text-brand-slate">${esc(a.responsible_label)}</span>` : "";
+    return av + more + lab;
+  }
+
+  function agRow(a) {
+    const p = ag.procs.get(a.process_id);
+    const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || "Sem processo";
+    const done = a.status === "concluida";
+    const canc = a.status === "cancelada";
+    const t = timeOf(a);
+    const when = t ? t + (a.end_time ? "–" + String(a.end_time).slice(0, 5) : "") : "";
+    const span = a.end_date && a.end_date > a.due_date ? `até ${shortDate(a.end_date)}` : "";
+    const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
+    const tags = (a.tags || []).slice(0, 3).map((x) => `<span class="ag-tag">${esc(x)}</span>`).join("");
+    return `<li class="ag-row ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}">
+      <button type="button" data-ag-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" ${canc ? "disabled" : ""} aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${canc ? "Cancelada" : done ? "Reabrir" : "Marcar como concluída"}"></button>
+      <div class="min-w-0">
+        <p class="text-sm font-medium text-brand-navy">${actBadge(a.kind)} <span class="${canc ? "line-through" : ""}">${esc(a.title)}</span>${canc ? ` <span class="ag-tag">Cancelada</span>` : ""}</p>
+        <p class="text-xs text-brand-slate truncate">${esc(sub)} ${tags}</p>
+      </div>
+      <div class="ag-meta">
+        <span class="text-xs text-brand-slate whitespace-nowrap">${esc([when, span].filter(Boolean).join(" · "))}</span>
+        ${prio}
+        <span class="ag-avs">${agAvatars(a)}</span>
+      </div>
+    </li>`;
+  }
+
+  function dayHeading(iso) {
+    const d = daysUntil(iso);
+    const base = `${WEEKDAYS[new Date(iso + "T00:00:00").getDay()]}, ${formatDateBR(iso)}`;
+    return d === 0 ? `Hoje · ${base}` : d === 1 ? `Amanhã · ${base}` : d === -1 ? `Ontem · ${base}` : base;
+  }
+
+  function agListHtml(acts, opts) {
+    if (!acts.length) return `<div class="card py-8 text-center text-sm text-brand-slate">Nenhuma atividade com estes filtros.</div>`;
+    const t = todayISO();
+    const groups = [];
+    const lateOn = ag.status === "open" && !opts?.single;
+    const late = lateOn ? acts.filter((a) => a.due_date < t) : [];
+    if (late.length) groups.push({ head: `Atrasadas (${late.length})`, tone: "text-rose-700", items: late });
+    const rest = lateOn ? acts.filter((a) => a.due_date >= t) : acts;
+    const byDay = new Map();
+    rest.forEach((a) => { if (!byDay.has(a.due_date)) byDay.set(a.due_date, []); byDay.get(a.due_date).push(a); });
+    byDay.forEach((items, d) => groups.push({ head: dayHeading(d), tone: d === t ? "text-amber-700" : "text-brand-navy", items, hideHead: opts?.single }));
+    let left = ag.shown;
+    let cut = false;
+    const html = groups.map((g) => {
+      if (left <= 0) { cut = true; return ""; }
+      const items = g.items.slice(0, left);
+      if (items.length < g.items.length) cut = true;
+      left -= items.length;
+      return `<div class="card mb-3">${g.hideHead ? "" : `<h3 class="text-xs font-semibold uppercase tracking-wide ${g.tone} mb-1">${esc(g.head)}</h3>`}<ul>${items.map(agRow).join("")}</ul></div>`;
+    }).join("");
+    return html + (cut ? `<div class="text-center"><button type="button" data-ag-more="1" class="px-4 py-2 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Mostrar mais</button></div>` : "");
+  }
+
+  function agChip(a) {
+    const t = timeOf(a);
+    return `<button type="button" data-ag-open="${a.id}" class="ag-chip ag-k-${a.kind} ${a.status === "concluida" || a.status === "cancelada" ? "is-done" : ""}" title="${esc(a.title)}">${t ? `<b>${esc(t)}</b> ` : ""}<span>${esc(clip(a.title, 70))}</span></button>`;
+  }
+
+  const onDay = (a, d) => a.due_date <= d && actLast(a) >= d;
+
+  function agWeekHtml(acts) {
+    const [from] = agRange();
+    const t = todayISO();
+    const cols = Array.from({ length: 7 }, (_, i) => isoAdd(from, i)).map((d) => {
+      const dt = new Date(d + "T00:00:00");
+      const list = acts.filter((a) => onDay(a, d));
+      return `<div class="ag-col ${d === t ? "is-today" : ""}">
+        <div class="ag-colhead"><button type="button" data-ag-day="${d}" class="ag-dayno"><small>${WEEKDAYS[dt.getDay()]}</small>${dt.getDate()}</button><button type="button" data-ag-new-day="${d}" class="ag-plus" title="Nova atividade neste dia" aria-label="Nova atividade neste dia">+</button></div>
+        <div class="ag-chips">${list.length ? list.map(agChip).join("") : `<span class="ag-empty">—</span>`}</div></div>`;
+    }).join("");
+    return `<div class="ag-week">${cols}</div>`;
+  }
+
+  function agMonthHtml(acts) {
+    const [from, to] = agRange();
+    const t = todayISO();
+    const cur = ag.anchor.slice(0, 7);
+    const head = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"].map((w) => `<div class="ag-wd">${w}</div>`).join("");
+    let cells = "";
+    for (let d = from; d <= to; d = isoAdd(d, 1)) {
+      const list = acts.filter((a) => onDay(a, d));
+      const shownList = list.slice(0, 3);
+      const more = list.length - shownList.length;
+      cells += `<div class="ag-cell ${d.slice(0, 7) !== cur ? "is-out" : ""} ${d === t ? "is-today" : ""}">
+        <button type="button" data-ag-day="${d}" class="ag-num">${Number(d.slice(8))}</button>
+        ${shownList.map(agChip).join("")}
+        ${more > 0 ? `<button type="button" data-ag-day="${d}" class="ag-more">+${more} mais</button>` : ""}</div>`;
+    }
+    return `<div class="ag-month">${head}${cells}</div>`;
+  }
+
+  function agNavLabel() {
+    if (ag.view === "day") { const s = longDate(ag.anchor); return s.charAt(0).toUpperCase() + s.slice(1); }
+    if (ag.view === "week") {
+      const [a, b] = agRange();
+      return `${formatDateBR(a).slice(0, 5)} a ${formatDateBR(b)}`;
+    }
+    return `${MONTH_NAMES[Number(ag.anchor.slice(5, 7)) - 1]} ${ag.anchor.slice(0, 4)}`;
+  }
+
+  function agPeopleLabel() {
+    const sel = agPeopleSet();
+    const all = ag.people === null;
+    let txt;
+    if (all) txt = "Todos";
+    else if (sel.size === 1 && sel.has(currentUser?.id)) txt = "Eu";
+    else if (sel.size === 1) { const id = [...sel][0]; txt = id === "none" ? "Sem responsável" : personName(id) || "1 pessoa"; }
+    else if (!sel.size) txt = "Ninguém";
+    else txt = `${sel.size} pessoas`;
+    return `${AG_ATTRIB[ag.attrib]}: ${txt}`;
+  }
+
+  function agTypeLabel() {
+    const k = ag.kinds.size ? (ag.kinds.size === 1 ? ACT_KINDS[[...ag.kinds][0]].label : `${ag.kinds.size} tipos`) : "Todos os tipos";
+    return `${k} · ${AG_STATUS[ag.status]}`;
+  }
+
+  function agToolbarHtml() {
+    const sel = agPeopleSet();
+    const all = ag.people === null;
+    const views = Object.entries(AG_VIEWS).map(([k, l]) => `<button type="button" data-ag-view="${k}" class="md-chip ${ag.view === k ? "is-on" : ""}">${l}</button>`).join("");
+    const kinds = [["prazo", "+ Prazo"], ["audiencia", "+ Audiência"], ["evento", "+ Evento"], ["tarefa", "+ Tarefa"]]
+      .map(([k, l]) => `<button type="button" data-ag-new="${k}" class="block w-full text-left px-3 py-2 text-sm hover:bg-slate-100 rounded">${l.slice(2)}</button>`).join("");
+    const newBtn = `<details class="relative" id="ag-new-menu"><summary class="btn-primary cursor-pointer list-none select-none">+ Nova atividade</summary><div class="absolute right-0 mt-1 w-44 bg-white border border-slate-200 rounded-lg shadow-lg p-1 z-30">${kinds}</div></details>`;
+    const people = [...st.people.map((p) => [p.id, p.full_name || "—"]), ["none", "Sem responsável (contencioso)"]];
+    const peopleHtml = people.map(([id, name]) => `<label class="flex items-center gap-2 text-sm text-brand-navy py-0.5"><input type="checkbox" data-ag-person="${esc(id)}" ${all || sel.has(id) ? "checked" : ""} />${esc(name)}</label>`).join("");
+    const respPop = ag.pop === "resp" ? `<div class="ag-pop">
+        <p class="text-xs text-brand-slate mb-1">Mostrar atividades por</p>
+        <div class="flex flex-wrap gap-x-3 mb-2">${Object.entries(AG_ATTRIB).map(([k, l]) => `<label class="text-sm text-brand-navy flex items-center gap-1"><input type="radio" name="ag-attrib" data-ag-attrib="${k}" ${ag.attrib === k ? "checked" : ""} />${l}</label>`).join("")}</div>
+        <div class="flex gap-2 mb-2"><button type="button" data-ag-people="me" class="md-chip">Só eu</button><button type="button" data-ag-people="all" class="md-chip">Todo o escritório</button></div>
+        <div class="max-h-56 overflow-y-auto border-t border-slate-100 pt-2">${peopleHtml}</div></div>` : "";
+    const typePop = ag.pop === "type" ? `<div class="ag-pop">
+        <p class="text-xs text-brand-slate mb-1">Tipo</p>
+        ${Object.entries(ACT_KINDS).map(([k, v]) => `<label class="flex items-center gap-2 text-sm text-brand-navy py-0.5"><input type="checkbox" data-ag-kind="${k}" ${!ag.kinds.size || ag.kinds.has(k) ? "checked" : ""} />${v.label}</label>`).join("")}
+        <p class="text-xs text-brand-slate mt-3 mb-1">Situação</p>
+        ${Object.entries(AG_STATUS).map(([k, l]) => `<label class="flex items-center gap-2 text-sm text-brand-navy py-0.5"><input type="radio" name="ag-status" data-ag-status="${k}" ${ag.status === k ? "checked" : ""} />${l}</label>`).join("")}</div>` : "";
+    const tags = [...new Set(ag.acts.flatMap((a) => a.tags || []))].sort((a, b) => a.localeCompare(b, "pt-BR"));
+    const tagSel = tags.length || ag.tag ? `<select id="ag-tag" class="${INPUT} sm:max-w-[13rem]" aria-label="Etiqueta"><option value="">Todas as etiquetas</option>${(tags.includes(ag.tag) || !ag.tag ? tags : [...tags, ag.tag]).map((x) => `<option value="${esc(x)}" ${ag.tag === x ? "selected" : ""}>${esc(x)}</option>`).join("")}</select>` : "";
+    const when = ag.view === "list"
+      ? `<select id="ag-period" class="${INPUT} sm:max-w-[16rem]" aria-label="Período">${Object.entries(AG_PERIOD).map(([k, l]) => `<option value="${k}" ${ag.period === k ? "selected" : ""}>${l}</option>`).join("")}</select>${ag.period === "custom" ? `<input id="ag-from" type="date" value="${esc(ag.from)}" class="${INPUT} sm:max-w-[10rem]" aria-label="De" /><input id="ag-to" type="date" value="${esc(ag.to)}" class="${INPUT} sm:max-w-[10rem]" aria-label="Até" />` : ""}`
+      : `<div class="flex items-center gap-1"><button type="button" data-ag-nav="-1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Anterior">‹</button><button type="button" data-ag-nav="0" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Hoje</button><button type="button" data-ag-nav="1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Próximo">›</button></div><span class="font-heading font-semibold text-brand-navy">${esc(agNavLabel())}</span>`;
+    return `
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3"><div class="flex flex-wrap gap-1">${views}</div>${newBtn}</div>
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <div class="relative ag-pop-wrap"><button type="button" data-ag-pop="resp" class="ag-filter ${ag.pop === "resp" ? "is-on" : ""}">${esc(agPeopleLabel())} <span aria-hidden="true">▾</span></button>${respPop}</div>
+        <div class="relative ag-pop-wrap"><button type="button" data-ag-pop="type" class="ag-filter ${ag.pop === "type" ? "is-on" : ""}">${esc(agTypeLabel())} <span aria-hidden="true">▾</span></button>${typePop}</div>
+        ${tagSel}
+        <input id="ag-q" type="search" value="${esc(ag.q)}" placeholder="Buscar atividade, processo ou etiqueta" class="${INPUT} sm:max-w-[16rem]" autocomplete="off" />
+      </div>
+      <div class="flex flex-wrap items-center gap-2 mb-4">${when}</div>`;
+  }
+
+  function agSummaryHtml() {
+    const s = ag.summary;
+    const v = (n) => (s ? n : "—");
+    return `<p class="text-xs font-semibold uppercase tracking-wide text-brand-mist mb-2">Atividades do escritório</p>
+      <div class="grid grid-cols-3 gap-3 mb-5">
+        <div class="stat-card"><p class="stat-label">Concluídas hoje</p><p class="stat-value">${v(s?.done)}</p></div>
+        <div class="stat-card"><p class="stat-label">A concluir hoje</p><p class="stat-value">${v(s?.today)}</p></div>
+        <div class="stat-card ${s?.late ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${v(s?.late)}</p></div>
+      </div>`;
+  }
+
+  function agBodyHtml() {
+    if (!ag.loaded) return `<p class="text-sm text-brand-slate">Carregando…</p>`;
+    const acts = agFiltered();
+    const count = `<p class="text-xs text-brand-slate mb-2">${acts.length} ${acts.length === 1 ? "atividade" : "atividades"}</p>`;
+    if (ag.view === "week") return count + agWeekHtml(acts);
+    if (ag.view === "month") return count + agMonthHtml(acts);
+    return count + agListHtml(acts, { single: ag.view === "day" });
+  }
+
+  function agPaintToolbar() { const el = $("ag-toolbar"); if (el) el.innerHTML = agToolbarHtml(); }
+  function agPaintBody() { const el = $("ag-body"); if (el) el.innerHTML = agBodyHtml(); }
+  function agPaintSummary() { const el = $("ag-summary"); if (el) el.innerHTML = agSummaryHtml(); }
+  function agPaint() {
+    agPaintSummary();
+    // A busca mantém o foco enquanto se digita.
+    const had = document.activeElement?.id === "ag-q";
+    const pos = had ? document.activeElement.selectionStart : 0;
+    agPaintToolbar();
+    agPaintBody();
+    if (had) { const q = $("ag-q"); if (q) { q.focus(); q.setSelectionRange(pos, pos); } }
+  }
+
+  async function agReload() {
+    const token = ++ag.token;
+    ag.loaded = false;
+    ag.shown = 150;
+    agPaintToolbar();
+    agPaintBody();
+    try {
+      await Promise.all([agLoad(), agLoadSummary().catch(() => { ag.summary = null; })]);
+    } catch (e) {
+      if (token === ag.token) { const b = $("ag-body"); if (b) b.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar a agenda: ${esc(e.message || e)}</p>`; }
+      return;
+    }
+    if (token === ag.token) agPaint();
+  }
+
+  async function agOpen(id) {
+    const a = ag.acts.find((x) => x.id === id);
+    if (!a) return;
+    try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir a atividade: " + (e.message || e)); }
+    const p = ag.procs.get(a.process_id);
+    openActForm(id, null, { ctx: "agenda", act: a, after: agReload, backTo: "agenda", procTitle: p?.title || a.context_label || "" });
+  }
+
+  async function agNew(kind, date) {
+    try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir o formulário: " + (e.message || e)); }
+    await openPicker(kind, {
+      allowNone: true,
+      onPick: (pid) => {
+        const p = pid ? st.list.find((r) => r.id === pid) : null;
+        openActForm(null, kind, { ctx: "agenda", processId: pid, procTitle: p?.title || "", date: date || (ag.view === "day" ? ag.anchor : null), after: agReload, backTo: "agenda" });
+      },
+    });
+  }
+
+  async function agToggle(id) {
+    const a = ag.acts.find((x) => x.id === id);
+    if (!a || a.status === "cancelada") return;
+    const done = a.status !== "concluida";
+    const patch = done
+      ? { status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }
+      : { status: "a_fazer", completed_at: null, completed_by: null };
+    try {
+      const { error } = await db.from("process_activities").update(patch).eq("id", id);
+      if (error) throw error;
+      if (done) await logCompletion(a, a.process_id);
+      Object.assign(a, patch);
+      if ((ag.status === "open" && done) || (ag.status === "done" && !done)) ag.acts = ag.acts.filter((x) => x.id !== id);
+      agPaintBody();
+      agLoadSummary().then(agPaintSummary).catch(() => {});
+    } catch (e) {
+      alert("Não foi possível atualizar a atividade: " + (e.message || e));
+    }
+  }
+
+  function agShift(dir) {
+    if (dir === 0) { ag.anchor = todayISO(); return; }
+    if (ag.view === "day") ag.anchor = isoAdd(ag.anchor, dir);
+    else if (ag.view === "week") ag.anchor = isoAdd(ag.anchor, 7 * dir);
+    else { const d = new Date(Number(ag.anchor.slice(0, 4)), Number(ag.anchor.slice(5, 7)) - 1 + dir, 1); ag.anchor = toISODate(d); }
+  }
+
+  function wireAgenda(root) {
+    root.addEventListener("click", (e) => {
+      const t = e.target;
+      const nm = $("ag-new-menu");
+      const nw = t.closest("[data-ag-new]");
+      if (nw) { nm?.removeAttribute("open"); return void agNew(nw.dataset.agNew); }
+      const vw = t.closest("[data-ag-view]");
+      if (vw) { ag.view = vw.dataset.agView; ag.pop = null; return void agReload(); }
+      const nv = t.closest("[data-ag-nav]");
+      if (nv) { agShift(Number(nv.dataset.agNav)); return void agReload(); }
+      const dy = t.closest("[data-ag-day]");
+      if (dy) { ag.view = "day"; ag.anchor = dy.dataset.agDay; return void agReload(); }
+      const nd = t.closest("[data-ag-new-day]");
+      if (nd) return void agNew("tarefa", nd.dataset.agNewDay);
+      const done = t.closest("[data-ag-done]");
+      if (done) return void agToggle(Number(done.dataset.agDone));
+      const op = t.closest("[data-ag-open]");
+      if (op) return void agOpen(Number(op.dataset.agOpen));
+      const pp = t.closest("[data-ag-pop]");
+      if (pp) { ag.pop = ag.pop === pp.dataset.agPop ? null : pp.dataset.agPop; return agPaintToolbar(); }
+      const pe = t.closest("[data-ag-people]");
+      if (pe) { ag.people = pe.dataset.agPeople === "all" ? null : new Set(currentUser?.id ? [currentUser.id] : []); agPaintToolbar(); return agPaintBody(); }
+      if (t.closest("[data-ag-more]")) { ag.shown += 150; return agPaintBody(); }
+    });
+    root.addEventListener("change", (e) => {
+      const t = e.target;
+      if (t.dataset.agPerson) {
+        const ids = [...st.people.map((p) => p.id), "none"];
+        const cur = ag.people === null ? new Set(ids) : agPeopleSet();
+        if (t.checked) cur.add(t.dataset.agPerson); else cur.delete(t.dataset.agPerson);
+        ag.people = ids.every((id) => cur.has(id)) ? null : cur;
+        agPaintToolbar(); return agPaintBody();
+      }
+      if (t.dataset.agAttrib) { ag.attrib = t.dataset.agAttrib; agPaintToolbar(); return agPaintBody(); }
+      if (t.dataset.agKind) {
+        const all = Object.keys(ACT_KINDS);
+        const cur = ag.kinds.size ? new Set(ag.kinds) : new Set(all);
+        if (t.checked) cur.add(t.dataset.agKind); else cur.delete(t.dataset.agKind);
+        ag.kinds = all.every((k) => cur.has(k)) ? new Set() : cur;
+        agPaintToolbar(); return agPaintBody();
+      }
+      if (t.dataset.agStatus) { ag.status = t.dataset.agStatus; return void agReload(); }
+      if (t.id === "ag-tag") { ag.tag = t.value; agPaintToolbar(); return agPaintBody(); }
+      if (t.id === "ag-period") { ag.period = t.value; if (t.value === "custom") { agPaintToolbar(); if (!(ag.from || ag.to)) return; } return void agReload(); }
+      if (t.id === "ag-from" || t.id === "ag-to") { ag[t.id === "ag-from" ? "from" : "to"] = t.value; return void agReload(); }
+    });
+    root.addEventListener("input", (e) => {
+      if (e.target.id === "ag-q") { ag.q = e.target.value; ag.shown = 150; agPaintBody(); }
+    });
+    document.addEventListener("click", (e) => {
+      if (!ag.pop) return;
+      // composedPath é calculado antes de o clique redesenhar a barra, por isso ainda inclui o painel.
+      if (e.composedPath().some((n) => n.classList?.contains("ag-pop-wrap"))) return;
+      ag.pop = null;
+      agPaintToolbar();
+    });
+  }
+
+  async function renderAgenda() {
+    const root = $("agenda-root");
+    if (!root) return;
+    if (!ag.wired) { wireAgenda(root); wirePicker(); ag.wired = true; }
+    agPeopleSet();
+    root.innerHTML = `<div id="ag-summary"></div><div id="ag-toolbar"></div><div id="ag-body"></div>`;
+    agPaintSummary();
+    try { await ensurePeople(); } catch (e) { root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar a equipe: ${esc(e.message || e)}</p>`; return; }
+    await agReload();
+  }
+
+  window.renderAgenda = renderAgenda;
   window.renderMeuDia = renderMeuDia;
   window.renderTimesheet = renderTimesheet;
 })();

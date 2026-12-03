@@ -157,7 +157,7 @@ function setupNav() {
 
 // Qual item do menu fica marcado em cada tela (as demais ficam sob "Escritório").
 function markNav(key) {
-  const k = key === "home" || key === "processos" || key === "timesheet" ? key : "office";
+  const k = key === "home" || key === "processos" || key === "agenda" || key === "timesheet" ? key : "office";
   document.querySelectorAll("[data-nav]").forEach((el) => el.classList.toggle("is-active", el.dataset.nav === k));
 }
 
@@ -172,6 +172,7 @@ function goToPanel(key, opts) {
     return;
   }
   if (key === "home" && window.renderMeuDia) window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
+  if (key === "agenda" && window.renderAgenda) window.renderAgenda().catch((e) => console.error("Agenda:", e));
   if (key === "timesheet" && window.renderTimesheet) window.renderTimesheet().catch((e) => console.error("Timesheet:", e));
   if (key === "equipe") renderTeamCalendar().catch((e) => console.error("Calendário:", e));
   if (key === "pedidos") renderRequests().catch((e) => console.error("Pedidos:", e));
