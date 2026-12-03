@@ -2670,7 +2670,7 @@
     const d = daysUntil(a.due_date);
     const when = d === 0 ? "Hoje" : d === 1 ? "Amanhã" : shortDate(a.due_date);
     const t = timeOf(a);
-    const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
+    const prio = a.priority === "alta" || a.priority === "media" ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority])}</span>` : "";
     return `<div class="kb-card kb-k-${esc(a.kind)} ${done ? "is-done" : ""}" draggable="true" data-kb-card="${a.id}">
       <div class="flex items-start gap-2">
         <button type="button" data-kb-done="${a.id}" class="md-ck mt-0.5 shrink-0 ${done ? "is-checked" : ""}" aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${done ? "Concluída. Clique para reabrir" : "Marcar como concluída"}"></button>
