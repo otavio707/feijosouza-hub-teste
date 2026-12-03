@@ -237,6 +237,7 @@
   }
 
   async function loadDetail(id) {
+    await tsEnsureRef();
     const [p, parties, history, acts, sheets] = await Promise.all([
       db.from("processes").select("*").eq("id", id).single(),
       db.from("process_parties").select("*").eq("process_id", id).order("id"),
@@ -296,6 +297,22 @@
   const PRIORITIES = { alta: "Alta", media: "Média", baixa: "Baixa" };
   const HIST_KINDS = { andamento: "Andamento", nota: "Anotação", publicacao: "Publicação", atividade: "Atividade" };
   const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
+
+  // Tipos de lançamento (com valor por hora) e metas diárias de horas, vindos do banco.
+  const tsRef = { types: [], goals: { advogado: 360, estagiario: 270 }, loaded: false };
+  const TS_STATUS = { lancado: "Lançado", faturado: "Faturado", faturado_recebido: "Faturado e recebido" };
+  async function tsEnsureRef() {
+    if (tsRef.loaded) return;
+    const [t, g] = await Promise.all([
+      db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position").order("position"),
+      db.from("timesheet_goals").select("role,daily_minutes"),
+    ]);
+    if (!t.error) tsRef.types = t.data || [];
+    if (!g.error) for (const r of g.data || []) tsRef.goals[r.role] = r.daily_minutes;
+    tsRef.loaded = !t.error && !g.error;
+  }
+  const tsType = (id) => tsRef.types.find((x) => x.id === id);
+  const tsGoalFor = (isIntern) => Number((isIntern ? tsRef.goals.estagiario : tsRef.goals.advogado) || 0);
 
   const todayISO = () => toISODate(new Date());
   // Em cada dia, o prazo vem primeiro; depois as demais por horário.
@@ -682,15 +699,18 @@
     for (const x of d.timesheets) byPerson.set(x.user_id, (byPerson.get(x.user_id) || 0) + x.minutes);
     const sugg = [...new Set([...TS_SUGGESTIONS, ...d.timesheets.map((x) => x.kind).filter(Boolean)])];
     const respOpts = st.people.map((p) => `<option value="${esc(p.id)}" ${p.id === me ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
+    const typeOpts = tsRef.types.filter((t) => t.active).map((t) => `<option value="${esc(t.id)}" ${t.name === "Hora padrão" ? "selected" : ""}>${esc(t.name)}</option>`).join("");
+    const showMoney = isAdmin();
     const form = `
       <div class="card mb-4">
         <datalist id="dl-ts-kinds">${sugg.map((k) => `<option value="${esc(k)}"></option>`).join("")}</datalist>
-        <div class="grid sm:grid-cols-[150px_120px_1fr_1fr] gap-3">
+        <div class="grid sm:grid-cols-4 gap-3">
           <label class="text-xs text-brand-slate">Data<input id="ts-date" type="date" value="${esc(todayISO())}" class="${INPUT} mt-1" /></label>
           <label class="text-xs text-brand-slate">Duração<input id="ts-dur" type="text" placeholder="1:30" maxlength="8" class="${INPUT} mt-1" /></label>
-          <label class="text-xs text-brand-slate">Tipo<input id="ts-kind" type="text" list="dl-ts-kinds" maxlength="80" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Tipo de lançamento<select id="ts-type" class="${INPUT} mt-1">${typeOpts}</select></label>
           <label class="text-xs text-brand-slate">Responsável<select id="ts-user" class="${INPUT} mt-1">${respOpts}</select></label>
-          <label class="text-xs text-brand-slate sm:col-span-4">Descrição do serviço<input id="ts-desc" type="text" maxlength="1000" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Serviço<input id="ts-kind" type="text" list="dl-ts-kinds" maxlength="80" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate sm:col-span-3">Descrição do serviço<input id="ts-desc" type="text" maxlength="1000" class="${INPUT} mt-1" /></label>
         </div>
         <p class="text-xs text-brand-slate mt-2">Duração em horas e minutos: 1:30, 1h30, 2h ou 45min.</p>
         <p id="ts-error" class="mt-2 text-sm text-rose-700 hidden"></p>
@@ -702,17 +722,19 @@
           <td class="px-3 py-2 text-sm whitespace-nowrap">${esc(formatDateBR(x.work_date))}</td>
           <td class="px-3 py-2 text-sm">${esc(personName(x.user_id) || "—")}</td>
           <td class="px-3 py-2 text-sm">${esc(x.kind || "—")}</td>
+          <td class="px-3 py-2 text-sm">${esc(tsType(x.type_id)?.name || "—")}<span class="block text-xs text-brand-slate">${esc(TS_STATUS[x.status] || "")}</span></td>
           <td class="px-3 py-2 text-sm">${esc(x.description)}</td>
           <td class="px-3 py-2 text-sm whitespace-nowrap font-medium">${esc(fmtMin(x.minutes))}</td>
+          ${showMoney ? `<td class="px-3 py-2 text-sm whitespace-nowrap text-right">${esc(money(x.amount))}</td>` : ""}
           <td class="px-3 py-2 text-sm text-right">${canTouch(x.created_by) ? `<button type="button" data-ts-del="${x.id}" class="text-xs underline text-brand-slate">Apagar</button>` : ""}</td>
         </tr>`).join("")
-      : `<tr><td colspan="6" class="px-3 py-6 text-sm text-brand-slate text-center">Nenhuma hora lançada neste ${d.process.kind === "caso" ? "caso" : "processo"}.</td></tr>`;
+      : `<tr><td colspan="${showMoney ? 8 : 7}" class="px-3 py-6 text-sm text-brand-slate text-center">Nenhuma hora lançada neste ${d.process.kind === "caso" ? "caso" : "processo"}.</td></tr>`;
     const people = [...byPerson.entries()].map(([id, m]) => `${esc(personName(id) || "—")}: ${esc(fmtMin(m))}`).join(" · ");
     return `
       ${form}
       <div class="card !p-0 overflow-x-auto">
-        <table class="w-full min-w-[640px]">
-          <thead><tr class="text-left text-xs font-medium text-brand-slate"><th class="px-3 py-2">Data</th><th class="px-3 py-2">Responsável</th><th class="px-3 py-2">Tipo</th><th class="px-3 py-2">Descrição</th><th class="px-3 py-2">Duração</th><th class="px-3 py-2"></th></tr></thead>
+        <table class="w-full min-w-[760px]">
+          <thead><tr class="text-left text-xs font-medium text-brand-slate"><th class="px-3 py-2">Data</th><th class="px-3 py-2">Responsável</th><th class="px-3 py-2">Serviço</th><th class="px-3 py-2">Lançamento</th><th class="px-3 py-2">Descrição</th><th class="px-3 py-2">Duração</th>${showMoney ? `<th class="px-3 py-2 text-right">Valor</th>` : ""}<th class="px-3 py-2"></th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
       </div>
@@ -1352,6 +1374,7 @@
         minutes,
         kind: v("ts-kind") || null,
         description: v("ts-desc"),
+        type_id: v("ts-type") || null,
         user_id: v("ts-user") || currentUser?.id || null,
       });
       if (error) throw error;
@@ -1724,6 +1747,7 @@
 
   async function loadMeuDia() {
     const uid = currentUser?.id;
+    await tsEnsureRef().catch(() => {});
     const [acts, ts] = await Promise.all([
       fetchAll(() =>
         db.from("process_activities")
@@ -1732,13 +1756,23 @@
           .or(`responsible_id.eq.${uid},participants.cs.{${uid}}`)
           .order("due_date").order("id")
       ),
-      db.from("process_timesheets").select("minutes").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
+      db.from("process_timesheets").select("minutes,work_date").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
     ]);
     if (ts.error) throw ts.error;
     md.acts = acts.sort(actCmp);
     md.procs = await procTitles(acts.map((a) => a.process_id));
     md.minutes = (ts.data || []).reduce((n, r) => n + (r.minutes || 0), 0);
+    md.todayMin = (ts.data || []).filter((r) => r.work_date === todayISO()).reduce((n, r) => n + (r.minutes || 0), 0);
     md.loaded = true;
+  }
+
+  // Texto do cartão de horas: quanto já foi lançado hoje em relação à meta diária (só em dia útil).
+  function mdGoalText() {
+    const goal = tsGoalFor(!!currentProfile?.is_intern);
+    const dow = new Date().getDay();
+    if (!goal || dow === 0 || dow === 6) return "lançadas no timesheet";
+    const t = md.todayMin || 0;
+    return `hoje ${fmtMin(t)} de ${fmtMin(goal)}${t >= goal ? " · meta batida" : ""}`;
   }
 
   // withDone: inclui as concluídas hoje (aparecem riscadas na lista, mas não entram nas contagens).
@@ -1809,7 +1843,7 @@
         <div class="stat-card ${b.late.length ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${b.late.length}</p><p class="stat-sub">${b.late.length ? "resolver primeiro" : "tudo em dia"}</p></div>
         <div class="stat-card"><p class="stat-label">Hoje</p><p class="stat-value">${b.today.length}</p><p class="stat-sub">${b.today.filter((a) => a.kind === "prazo").length} prazo(s)</p></div>
         <div class="stat-card"><p class="stat-label">Próximos 7 dias</p><p class="stat-value">${b.week.length}</p><p class="stat-sub">${b.week.filter((a) => a.kind === "audiencia").length} audiência(s)</p></div>
-        <div class="stat-card"><p class="stat-label">Horas na semana</p><p class="stat-value">${esc(fmtMin(md.minutes))}</p><p class="stat-sub">lançadas no timesheet</p></div>
+        <div class="stat-card"><p class="stat-label">Horas na semana</p><p class="stat-value">${esc(fmtMin(md.minutes))}</p><p class="stat-sub">${esc(mdGoalText())}</p></div>
       </div>
       <div class="grid lg:grid-cols-3 gap-4 items-start">
         <div class="card lg:col-span-2">
@@ -1984,31 +2018,88 @@
   }
 
   // --- Timesheet geral: horas lançadas por mês, com acesso rápido ao processo ---
-  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], wired: false, loaded: false };
+  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], holidays: new Set(), vacations: [], wired: false, loaded: false };
   const MONTH_NAMES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
 
   async function loadTimesheetMonth() {
     const from = toISODate(new Date(tsv.y, tsv.m, 1));
     const to = toISODate(new Date(tsv.y, tsv.m + 1, 0));
-    const [rows, people] = await Promise.all([
+    await tsEnsureRef();
+    const [rows, people, hol, vac] = await Promise.all([
       fetchAll(() => {
-        let q = db.from("process_timesheets").select("id,process_id,work_date,minutes,kind,description,user_id").gte("work_date", from).lte("work_date", to).order("work_date", { ascending: false }).order("id", { ascending: false });
+        let q = db.from("process_timesheets").select("id,process_id,work_date,minutes,kind,description,user_id,type_id,status,amount,context_label").gte("work_date", from).lte("work_date", to).order("work_date", { ascending: false }).order("id", { ascending: false });
         if (tsv.who === "me") q = q.eq("user_id", currentUser?.id);
         else if (tsv.who !== "all") q = q.eq("user_id", tsv.who);
         return q;
       }),
-      tsv.people.length ? Promise.resolve(tsv.people) : sb.from("profiles").select("id,full_name").order("full_name").then(({ data }) => data || []),
+      tsv.people.length ? Promise.resolve(tsv.people) : sb.from("profiles").select("id,full_name,is_intern,left_at").order("full_name").then(({ data }) => data || []),
+      sb.from("holidays").select("date").gte("date", from).lte("date", to),
+      sb.from("vacations").select("user_id,start_date,end_date").eq("status", "approved").lte("start_date", to).gte("end_date", from),
     ]);
     tsv.rows = rows;
     tsv.people = people;
+    tsv.holidays = new Set((hol.data || []).map((h) => String(h.date).slice(0, 10)));
+    tsv.vacations = vac.data || [];
     tsv.procs = await procTitles(rows.map((r) => r.process_id));
     tsv.loaded = true;
+  }
+
+  // Meta diária do mês para uma pessoa: dias úteis, menos feriados cadastrados, férias aprovadas e dias após a saída.
+  // O dia de hoje ainda está em andamento, por isso não entra na contagem de dias fechados.
+  function tsGoalStats() {
+    const pid = tsv.who === "me" ? currentUser?.id : tsv.who;
+    if (!pid || pid === "all") return null;
+    const person = tsv.people.find((p) => p.id === pid) || (pid === currentUser?.id ? currentProfile : null);
+    const goal = tsGoalFor(!!person?.is_intern);
+    if (!goal) return null;
+    const perDay = new Map();
+    for (const r of tsv.rows) perDay.set(r.work_date, (perDay.get(r.work_date) || 0) + r.minutes);
+    const today = todayISO();
+    const last = new Date(tsv.y, tsv.m + 1, 0).getDate();
+    const left = person?.left_at ? String(person.left_at).slice(0, 10) : null;
+    const vacs = tsv.vacations.filter((v) => v.user_id === pid);
+    const closed = [];
+    let todayValid = false;
+    for (let d = 1; d <= last; d++) {
+      const iso = toISODate(new Date(tsv.y, tsv.m, d));
+      const dow = new Date(tsv.y, tsv.m, d).getDay();
+      if (dow === 0 || dow === 6 || tsv.holidays.has(iso)) continue;
+      if (left && iso > left) continue;
+      if (vacs.some((v) => v.start_date <= iso && iso <= v.end_date)) continue;
+      if (iso === today) { todayValid = true; continue; }
+      if (iso > today) continue;
+      closed.push({ iso, min: perDay.get(iso) || 0 });
+    }
+    const missed = closed.filter((x) => x.min < goal);
+    return { goal, isIntern: !!person?.is_intern, closed: closed.length, met: closed.length - missed.length, missed, todayValid, todayMin: perDay.get(today) || 0, isCurrent: tsv.y === new Date().getFullYear() && tsv.m === new Date().getMonth(), name: person?.full_name || "" };
+  }
+
+  function tsGoalHtml() {
+    const g = tsGoalStats();
+    if (!g) return "";
+    const pct = Math.min(100, Math.round((g.todayMin / g.goal) * 100));
+    const todayBlock = g.isCurrent && g.todayValid
+      ? `<div class="mt-3"><p class="text-xs text-brand-slate">Hoje: <strong class="text-brand-navy">${esc(fmtMin(g.todayMin))}</strong> de ${esc(fmtMin(g.goal))}${g.todayMin >= g.goal ? " · meta batida" : ""}</p>
+           <div class="h-2 rounded-full bg-slate-100 mt-1 overflow-hidden"><div class="h-2 rounded-full ${g.todayMin >= g.goal ? "bg-emerald-500" : "bg-amber-500"}" style="width:${pct}%"></div></div></div>`
+      : "";
+    const missed = g.missed.length
+      ? `<p class="text-xs text-brand-slate mt-3">Dias abaixo da meta:</p><div class="flex flex-wrap gap-1 mt-1">${g.missed.map((x) => `<span class="text-[11px] border border-amber-200 bg-amber-50 text-amber-800 rounded px-1.5 py-0.5">${esc(formatDateBR(x.iso).slice(0, 5))} · ${esc(fmtMin(x.min))}</span>`).join("")}</div>`
+      : g.closed ? `<p class="text-xs text-emerald-700 mt-3">Todos os dias fechados até aqui bateram a meta.</p>` : "";
+    return `<div class="card mb-4 max-w-xl">
+      <p class="stat-label">Meta diária de horas${g.name ? " · " + esc(g.name) : ""}</p>
+      <p class="text-sm text-brand-slate mt-1"><strong class="text-brand-navy">${esc(fmtMin(g.goal))}</strong> por dia útil (${g.isIntern ? "estagiário" : "advogado"}) · bateu a meta em <strong class="text-brand-navy">${g.met} de ${g.closed}</strong> dia(s) útil(eis) ${g.isCurrent ? "já fechados" : "do mês"}.</p>
+      ${todayBlock}${missed}
+      <p class="text-xs text-brand-mist mt-3">Contam todas as horas lançadas, inclusive as não cobráveis. Descontados fins de semana, feriados cadastrados e férias aprovadas.</p>
+    </div>`;
   }
 
   function timesheetPageHtml() {
     const nameOf = (id) => tsv.people.find((p) => p.id === id)?.full_name || "—";
     const total = tsv.rows.reduce((n, r) => n + r.minutes, 0);
     const days = new Set(tsv.rows.map((r) => r.work_date)).size;
+    const billableMin = tsv.rows.reduce((n, r) => n + (tsType(r.type_id)?.billable ? r.minutes : 0), 0);
+    const showMoney = isAdmin();
+    const amount = tsv.rows.reduce((n, r) => n + Number(r.amount || 0), 0);
     const whoSel = isAdmin()
       ? `<select id="tsv-who" class="${INPUT} sm:max-w-[14rem]"><option value="me" ${tsv.who === "me" ? "selected" : ""}>Meus lançamentos</option><option value="all" ${tsv.who === "all" ? "selected" : ""}>Toda a equipe</option>${tsv.people.map((p) => `<option value="${esc(p.id)}" ${tsv.who === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("")}</select>`
       : "";
@@ -2016,14 +2107,17 @@
     const body = tsv.rows.length
       ? tsv.rows.map((r) => {
           const p = tsv.procs.get(r.process_id);
-          return `<tr class="border-t border-slate-100 cursor-pointer hover:bg-slate-50" data-tsv-open="${r.process_id}">
+          const sub = [tsType(r.type_id)?.name, r.kind, TS_STATUS[r.status]].filter(Boolean).join(" · ");
+          const title = r.process_id ? p?.title || "—" : `${r.context_label || "Sem processo"} (avulso)`;
+          return `<tr class="border-t border-slate-100 ${r.process_id ? "cursor-pointer hover:bg-slate-50" : ""}" ${r.process_id ? `data-tsv-open="${r.process_id}"` : ""}>
             <td class="py-2 pr-3 whitespace-nowrap text-brand-slate">${esc(formatDateBR(r.work_date))}</td>
-            <td class="py-2 pr-3"><span class="font-medium text-brand-navy">${esc(p?.title || "—")}</span>${r.kind ? `<span class="block text-xs text-brand-slate">${esc(r.kind)}</span>` : ""}</td>
+            <td class="py-2 pr-3"><span class="font-medium text-brand-navy">${esc(title)}</span>${sub ? `<span class="block text-xs text-brand-slate">${esc(sub)}</span>` : ""}</td>
             <td class="py-2 pr-3 text-brand-slate">${esc(clip(r.description, 140))}</td>
             ${showUser ? `<td class="py-2 pr-3 whitespace-nowrap text-brand-slate">${esc(nameOf(r.user_id))}</td>` : ""}
-            <td class="py-2 text-right whitespace-nowrap font-medium text-brand-navy">${esc(fmtMin(r.minutes))}</td></tr>`;
+            <td class="py-2 text-right whitespace-nowrap font-medium text-brand-navy">${esc(fmtMin(r.minutes))}</td>
+            ${showMoney ? `<td class="py-2 pl-3 text-right whitespace-nowrap text-brand-slate">${esc(money(r.amount))}</td>` : ""}</tr>`;
         }).join("")
-      : `<tr><td colspan="5" class="py-6 text-center text-brand-slate">Nenhum lançamento neste mês.</td></tr>`;
+      : `<tr><td colspan="6" class="py-6 text-center text-brand-slate">Nenhum lançamento neste mês.</td></tr>`;
     return `
       <div class="flex flex-wrap items-center gap-2 mb-4">
         <button type="button" data-tsv-month="-1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Mês anterior">‹</button>
@@ -2032,12 +2126,14 @@
         ${whoSel}
         <button type="button" data-tsv-add="1" class="btn-primary sm:ml-auto">+ Lançar horas</button>
       </div>
-      <div class="grid grid-cols-2 gap-3 mb-4 max-w-md">
-        <div class="stat-card"><p class="stat-label">Total do mês</p><p class="stat-value">${esc(fmtMin(total))}</p><p class="stat-sub">${tsv.rows.length} lançamento(s)</p></div>
+      <div class="grid grid-cols-2 ${showMoney ? "sm:grid-cols-3 max-w-2xl" : "max-w-md"} gap-3 mb-4">
+        <div class="stat-card"><p class="stat-label">Total do mês</p><p class="stat-value">${esc(fmtMin(total))}</p><p class="stat-sub">${tsv.rows.length} lançamento(s) · ${esc(fmtMin(billableMin))} cobráveis</p></div>
         <div class="stat-card"><p class="stat-label">Dias com horas</p><p class="stat-value">${days}</p><p class="stat-sub">${days ? esc(fmtMin(Math.round(total / days))) + " por dia" : "—"}</p></div>
+        ${showMoney ? `<div class="stat-card"><p class="stat-label">Valor lançado</p><p class="stat-value">${esc(money(amount))}</p><p class="stat-sub">tempo × valor da hora</p></div>` : ""}
       </div>
+      ${tsGoalHtml()}
       <div class="card overflow-x-auto">
-        <table class="w-full text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Data</th><th class="pb-2 pr-3">Processo ou caso</th><th class="pb-2 pr-3">Serviço</th>${showUser ? `<th class="pb-2 pr-3">Quem</th>` : ""}<th class="pb-2 text-right">Tempo</th></tr></thead>
+        <table class="w-full text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Data</th><th class="pb-2 pr-3">Processo ou caso</th><th class="pb-2 pr-3">Serviço</th>${showUser ? `<th class="pb-2 pr-3">Quem</th>` : ""}<th class="pb-2 text-right">Tempo</th>${showMoney ? `<th class="pb-2 pl-3 text-right">Valor</th>` : ""}</tr></thead>
         <tbody>${body}</tbody></table>
       </div>`;
   }
