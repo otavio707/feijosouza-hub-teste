@@ -123,6 +123,9 @@
     openActs: [],
     listView: "lista", // "lista" | "pastas"
     actFilter: "abertas",
+    hKind: "",
+    hQ: "",
+    hShown: 50,
     amodal: null,
     loaded: false,
     q: "",
@@ -213,11 +216,24 @@
     st.loaded = true;
   }
 
+  // O Supabase devolve no máximo 1000 linhas por consulta; processos com histórico longo vêm em blocos.
+  async function fetchHistory(id) {
+    const all = [];
+    for (let from = 0; ; from += 1000) {
+      const r = await db.from("process_history").select("*").eq("process_id", id)
+        .order("occurred_on", { ascending: false }).order("id", { ascending: false }).range(from, from + 999);
+      if (r.error) return { data: null, error: r.error };
+      all.push(...(r.data || []));
+      if (!r.data || r.data.length < 1000) break;
+    }
+    return { data: all, error: null };
+  }
+
   async function loadDetail(id) {
     const [p, parties, history, acts, sheets] = await Promise.all([
       db.from("processes").select("*").eq("id", id).single(),
       db.from("process_parties").select("*").eq("process_id", id).order("id"),
-      db.from("process_history").select("*").eq("process_id", id).order("occurred_on", { ascending: false }).order("id", { ascending: false }),
+      fetchHistory(id),
       db.from("process_activities").select("*").eq("process_id", id).order("due_date").order("id"),
       db.from("process_timesheets").select("*").eq("process_id", id).order("work_date", { ascending: false }).order("id", { ascending: false }),
     ]);
@@ -693,16 +709,39 @@
         </div>
         <div class="mt-3"><button type="button" data-proc="add-history" class="btn-primary">Adicionar ao histórico</button></div>
       </div>`;
-    const items = d.history.length
-      ? d.history.map((h) => {
+    const kinds = [["", "Todos"], ["andamento", "Andamentos"], ["atividade", "Atividades"], ["publicacao", "Publicações"], ["nota", "Anotações"]];
+    const count = (k) => (k ? d.history.filter((h) => h.kind === k).length : d.history.length);
+    const seg = (k, l) => `<button type="button" data-hist-kind="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.hKind === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l} <span class="opacity-70">${count(k)}</span></button>`;
+    const bar = `
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        ${kinds.filter(([k]) => !k || count(k)).map(([k, l]) => seg(k, l)).join("")}
+        <input id="proc-hq" type="search" value="${esc(st.hQ)}" placeholder="Buscar no histórico" class="${INPUT} sm:max-w-xs sm:ml-auto" />
+      </div>`;
+    return form + bar + `<div id="proc-h-list">${historyListHtml(d)}</div>`;
+  }
+
+  function historyListHtml(d) {
+    const q = st.hQ.trim().toLowerCase();
+    const all = d.history.filter((h) => (!st.hKind || h.kind === st.hKind) && (!q || `${h.body || ""} ${h.degree || ""}`.toLowerCase().includes(q)));
+    const shown = all.slice(0, st.hShown);
+    const items = shown.length
+      ? shown.map((h) => {
           const mine = h.created_by === currentUser?.id || isAdmin();
           return `<li class="border-t border-slate-100 py-3 first:border-t-0">
-            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}
+            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}${h.degree ? ` · ${esc(h.degree)}` : ""}
               ${mine ? `<button type="button" data-proc-del-h="${h.id}" class="ml-2 underline">Apagar</button>` : ""}</p>
             <p class="text-sm text-brand-navy whitespace-pre-wrap">${esc(h.body)}</p></li>`;
         }).join("")
-      : `<li class="text-sm text-brand-slate">Nenhum lançamento no histórico. O histórico guarda andamentos e anotações; prazos, tarefas e audiências ficam em Atividades.</li>`;
-    return form + `<div class="card"><ul>${items}</ul></div>`;
+      : `<li class="text-sm text-brand-slate">${d.history.length ? "Nada encontrado com esse filtro." : "Nenhum lançamento no histórico. O histórico guarda andamentos e anotações; prazos, tarefas e audiências ficam em Atividades."}</li>`;
+    const more = all.length > shown.length
+      ? `<div class="pt-3 text-center"><button type="button" data-proc="hist-more" class="px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100">Mostrar mais (${all.length - shown.length} restantes)</button></div>`
+      : "";
+    return `<div class="card"><ul>${items}</ul>${more}</div>`;
+  }
+
+  function renderHistList() {
+    const el = $("proc-h-list");
+    if (el && st.detail) el.innerHTML = historyListHtml(st.detail);
   }
 
   // --------------------------------------------------------------------------
@@ -1253,6 +1292,7 @@
     st.view = "detail";
     st.openId = id;
     st.tab = tab || "resumo";
+    st.hKind = ""; st.hQ = ""; st.hShown = 50;
     st.detail = null;
     render();
     try {
@@ -1308,6 +1348,11 @@
         st.page = 0;
         render();
       }
+      if (e.target.id === "proc-hq") {
+        st.hQ = e.target.value;
+        st.hShown = 50;
+        renderHistList();
+      }
     });
     root.addEventListener("change", (e) => {
       if (e.target.id === "af-kind") {
@@ -1327,6 +1372,14 @@
       if (vw) { st.listView = vw.dataset.procView; st.page = 0; return void render(); }
       const af = t.closest("[data-act-filter]");
       if (af) { st.actFilter = af.dataset.actFilter; return void render(); }
+      const hk = t.closest("[data-hist-kind]");
+      if (hk) {
+        st.hKind = hk.dataset.histKind; st.hShown = 50;
+        const hq = st.hQ;
+        render();
+        const qi = $("proc-hq"); if (qi) qi.value = hq;
+        return;
+      }
       const tg = t.closest("[data-act-toggle]");
       if (tg) return void toggleActivity(Number(tg.dataset.actToggle));
       const ae = t.closest("[data-act-edit]");
@@ -1368,6 +1421,7 @@
           return renderModal();
         }
         case "add-history": return void addHistory();
+        case "hist-more": st.hShown += 100; return renderHistList();
         case "act-save": return void saveActivity();
         case "act-cancel": st.amodal = null; return renderActModal();
         case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
