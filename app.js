@@ -85,11 +85,14 @@ async function enterApp(user) {
   }
   if (currentProfile?.is_admin && window.setupCrmTile) window.setupCrmTile();
   if (currentProfile?.is_admin && window.setupFinanceTile) window.setupFinanceTile();
+  // Itens do menu só para administradores (Comercial e Financeiro).
+  document.querySelectorAll("#nav-comercial, #nav-financeiro").forEach((el) => el.classList.toggle("hidden", !currentProfile?.is_admin));
 
   document.getElementById("welcome-msg").textContent =
     `Olá, ${currentProfile?.full_name || user.email}`;
 
   setupNav();
+  markNav("home");
   // Carrega os feriados extras (recesso, municipais) ANTES de tudo o que
   // depende de contar dias úteis (dashboard, férias, saldo do perfil).
   await loadHolidays();
@@ -107,6 +110,7 @@ async function enterApp(user) {
     loadShiftSwaps(),
     loadProfileTab(),
   ]);
+  if (window.renderMeuDia) window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
 }
 
 async function ensureProfileLoaded(user) {
@@ -124,16 +128,51 @@ async function ensureProfileLoaded(user) {
 // Navegação (landing page + telas em "quadrados")
 // ----------------------------------------------------------------------------
 
+let navWired = false;
+
 function setupNav() {
   document.querySelectorAll("[data-goto]").forEach((el) => {
     el.addEventListener("click", () => goToPanel(el.dataset.goto));
   });
+  if (navWired) return;
+  navWired = true;
+  const menu = document.getElementById("nav-office-menu");
+  const toggle = (open) => {
+    if (!menu) return;
+    const show = open ?? menu.classList.contains("hidden");
+    menu.classList.toggle("hidden", !show);
+    document.getElementById("nav-office-btn")?.setAttribute("aria-expanded", String(show));
+  };
+  document.getElementById("nav-office-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggle(); });
+  document.getElementById("bottom-office-btn")?.addEventListener("click", (e) => { e.stopPropagation(); toggle(); });
+  document.addEventListener("click", (e) => {
+    if (menu && !menu.classList.contains("hidden") && !menu.contains(e.target)) toggle(false);
+  });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") toggle(false); });
+  // Comercial e Financeiro: o menu aciona os botões que o próprio app já cria.
+  document.querySelectorAll("[data-proxy]").forEach((el) => {
+    el.addEventListener("click", () => document.getElementById(el.dataset.proxy)?.click());
+  });
 }
 
-function goToPanel(key) {
+// Qual item do menu fica marcado em cada tela (as demais ficam sob "Escritório").
+function markNav(key) {
+  const k = key === "home" || key === "processos" || key === "timesheet" ? key : "office";
+  document.querySelectorAll("[data-nav]").forEach((el) => el.classList.toggle("is-active", el.dataset.nav === k));
+}
+
+function goToPanel(key, opts) {
+  document.getElementById("nav-office-menu")?.classList.add("hidden");
+  markNav(key);
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.add("hidden"));
   const panel = document.getElementById(`panel-${key}`);
   if (panel) panel.classList.remove("hidden");
+  if (opts?.skipRender) {
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    return;
+  }
+  if (key === "home" && window.renderMeuDia) window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
+  if (key === "timesheet" && window.renderTimesheet) window.renderTimesheet().catch((e) => console.error("Timesheet:", e));
   if (key === "equipe") renderTeamCalendar().catch((e) => console.error("Calendário:", e));
   if (key === "pedidos") renderRequests().catch((e) => console.error("Pedidos:", e));
   if (key === "comercial" && window.renderCrm) window.renderCrm().catch((e) => console.error("Comercial:", e));

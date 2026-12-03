@@ -3,7 +3,7 @@
 // ============================================================================
 // Carregado depois do app.js. Usa as globais dele (sb, currentProfile,
 // currentUser, escapeHtml, formatDateBR, toISODate, goToPanel) e expõe só
-// window.renderProcesses. As travas de verdade são as políticas de RLS e o
+// window.renderProcesses, window.renderMeuDia (tela inicial) e window.renderTimesheet. As travas de verdade são as políticas de RLS e o
 // gatilho da seção 38 do _db/schema.sql: só administradores apagam processo ou
 // trocam o responsável. Nenhum dado de processo fica neste arquivo.
 
@@ -1260,12 +1260,21 @@
       const f = st.folders.find((x) => String(x.id) === prev.folderId);
       return "Voltar à pasta" + (f ? " " + f.name : "");
     }
+    if (!prev && st.fromHome) return st.fromHome === "timesheet" ? "Voltar ao Timesheet" : "Voltar ao Meu dia";
     return "Voltar à lista";
   }
 
   function goBack() {
     const prev = st.back.pop();
     if (!prev) {
+      if (st.fromHome) {
+        const to = st.fromHome;
+        st.fromHome = null;
+        st.view = "list";
+        st.detail = null;
+        goToPanel(to);
+        return true;
+      }
       if (st.view !== "list") { st.view = "list"; st.detail = null; render(); return true; }
       return false; // já na lista: deixa o botão do topo ir para o início
     }
@@ -1457,14 +1466,19 @@
     d.cause_value = val ? val : null;
   }
 
+  function ensureWired() {
+    const root = $("proc-root");
+    if (!root || st.wired) return;
+    root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div><div id="proc-amodal"></div>`;
+    wire(root);
+    st.wired = true;
+  }
+
   async function renderProcesses() {
     const root = $("proc-root");
     if (!root) return;
-    if (!st.wired) {
-      root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div><div id="proc-amodal"></div>`;
-      wire(root);
-      st.wired = true;
-    }
+    ensureWired();
+    st.fromHome = null;
     const token = ++st.token;
     st.view = "list";
     st.detail = null;
@@ -1484,4 +1498,376 @@
   }
 
   window.renderProcesses = renderProcesses;
+
+  // --------------------------------------------------------------------------
+  // Meu dia (tela inicial) e Timesheet geral
+  // --------------------------------------------------------------------------
+
+  const WEEKDAYS = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+  const md = { filter: null, acts: [], procs: new Map(), minutes: 0, loaded: false, token: 0, picker: null };
+
+  function dueLabel(iso) {
+    const d = daysUntil(iso);
+    if (d < 0) return d === -1 ? "ontem" : `há ${-d} dias`;
+    if (d === 0) return "hoje";
+    if (d === 1) return "amanhã";
+    return WEEKDAYS[new Date(iso + "T00:00:00").getDay()];
+  }
+  const dueTone = (iso) => { const d = daysUntil(iso); return d < 0 ? "text-rose-700 font-semibold" : d === 0 ? "text-amber-700 font-semibold" : "text-brand-slate"; };
+  const shortDate = (iso) => formatDateBR(iso).slice(0, 5);
+  const timeOf = (a) => (a.due_time ? String(a.due_time).slice(0, 5) : "");
+
+  function mondayISO(offset) {
+    const d = getMondayOfWeek(new Date());
+    d.setDate(d.getDate() + (offset || 0));
+    return toISODate(d);
+  }
+
+  async function procTitles(ids) {
+    const out = new Map();
+    const uniq = [...new Set(ids)];
+    for (let i = 0; i < uniq.length; i += 150) {
+      const { data, error } = await db.from("processes").select("id,title,cnj_number").in("id", uniq.slice(i, i + 150));
+      if (error) throw error;
+      (data || []).forEach((p) => out.set(p.id, p));
+    }
+    return out;
+  }
+
+  async function loadMeuDia() {
+    const uid = currentUser?.id;
+    const [acts, ts] = await Promise.all([
+      fetchAll(() =>
+        db.from("process_activities")
+          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants")
+          .neq("status", "concluida")
+          .or(`responsible_id.eq.${uid},participants.cs.{${uid}}`)
+          .order("due_date").order("id")
+      ),
+      db.from("process_timesheets").select("minutes").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
+    ]);
+    if (ts.error) throw ts.error;
+    md.acts = acts;
+    md.procs = await procTitles(acts.map((a) => a.process_id));
+    md.minutes = (ts.data || []).reduce((n, r) => n + (r.minutes || 0), 0);
+    md.loaded = true;
+  }
+
+  function mdBuckets() {
+    const late = md.acts.filter((a) => daysUntil(a.due_date) < 0);
+    const today = md.acts.filter((a) => daysUntil(a.due_date) === 0);
+    const week = md.acts.filter((a) => { const d = daysUntil(a.due_date); return d >= 1 && d <= 7; });
+    const prazos = md.acts.filter((a) => a.kind === "prazo");
+    return { late, today, week, prazos };
+  }
+
+  function mdRow(a) {
+    const p = md.procs.get(a.process_id);
+    const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : "";
+    return `<li class="md-row">
+      <button type="button" data-md-done="${a.id}" class="md-ck" aria-label="Marcar como concluída" title="Marcar como concluída"></button>
+      <div class="min-w-0 cursor-pointer" data-md-open="${a.id}">
+        <p class="text-sm font-medium text-brand-navy">${actBadge(a.kind)} ${esc(a.title)}</p>
+        <p class="text-xs text-brand-slate truncate">${esc(sub)}</p>
+      </div>
+      <div class="text-right text-xs whitespace-nowrap" data-md-open="${a.id}">
+        <p class="${dueTone(a.due_date)}">${esc(dueLabel(a.due_date))}</p>
+        <p class="text-brand-mist">${esc(shortDate(a.due_date))}${timeOf(a) ? " · " + esc(timeOf(a)) : ""}</p>
+      </div>
+    </li>`;
+  }
+
+  function meuDiaHtml() {
+    const b = mdBuckets();
+    const first = (currentProfile?.full_name || "").trim().split(/\s+/)[0] || "";
+    const h = new Date().getHours();
+    const hello = (h < 12 ? "Bom dia" : h < 18 ? "Boa tarde" : "Boa noite") + (first ? ", " + first : "");
+    let when = new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" });
+    when = when.charAt(0).toUpperCase() + when.slice(1);
+    const bits = [];
+    bits.push(b.today.length ? `${b.today.length} ${b.today.length === 1 ? "atividade" : "atividades"} para hoje` : "nada para hoje");
+    if (b.late.length) bits.push(`${b.late.length} ${b.late.length === 1 ? "atrasada" : "atrasadas"}`);
+    const filter = md.filter || (b.late.length ? "late" : b.today.length ? "today" : "week");
+    const chips = [["late", "Atrasadas", b.late], ["today", "Hoje", b.today], ["week", "Próximos 7 dias", b.week], ["prazos", "Só prazos", b.prazos]];
+    const list = (chips.find(([k]) => k === filter) || chips[0])[2];
+    const chipHtml = chips.map(([k, l, arr]) => `<button type="button" data-md-filter="${k}" class="md-chip ${filter === k ? "is-on" : ""}">${l} ${arr.length}</button>`).join("");
+    const quick = [["prazo", "+ Prazo"], ["audiencia", "+ Audiência"], ["tarefa", "+ Tarefa"], ["ts", "+ Lançar horas"]]
+      .map(([k, l], i) => `<button type="button" data-md-add="${k}" class="${i === 0 ? "btn-primary" : "px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white"}">${l}</button>`).join("");
+    const hearings = md.acts.filter((a) => a.kind === "audiencia" && daysUntil(a.due_date) >= 0 && daysUntil(a.due_date) <= 7);
+    const hearingHtml = hearings.length
+      ? hearings.map((a) => {
+          const dt = new Date(a.due_date + "T00:00:00");
+          const p = md.procs.get(a.process_id);
+          return `<li class="flex gap-3 py-2.5 border-t border-slate-100 first:border-t-0 cursor-pointer" data-md-open="${a.id}">
+            <div class="md-date"><small>${WEEKDAYS[dt.getDay()]}</small>${dt.getDate()}</div>
+            <div class="min-w-0"><p class="text-sm font-medium text-brand-navy">${esc(a.title)}</p>
+            <p class="text-xs text-brand-slate truncate">${esc(p?.title || "")}${timeOf(a) ? " · " + esc(timeOf(a)) : ""}</p></div></li>`;
+        }).join("")
+      : `<li class="text-sm text-brand-slate">Nenhuma audiência nos próximos 7 dias.</li>`;
+    const empty = md.acts.length
+      ? "Nada neste filtro."
+      : "Você não tem atividades em aberto. Use os botões acima para criar um prazo, uma audiência ou uma tarefa em um processo ou caso.";
+    return `
+      <div class="flex flex-wrap items-end justify-between gap-3 mb-4">
+        <div><h2 class="font-heading text-2xl font-semibold text-brand-navy">${esc(hello)}</h2>
+          <p class="text-brand-slate">${esc(when)} · ${esc(bits.join(" e "))}</p></div>
+        <div class="flex flex-wrap gap-2">${quick}</div>
+      </div>
+      <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
+        <div class="stat-card ${b.late.length ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${b.late.length}</p><p class="stat-sub">${b.late.length ? "resolver primeiro" : "tudo em dia"}</p></div>
+        <div class="stat-card"><p class="stat-label">Hoje</p><p class="stat-value">${b.today.length}</p><p class="stat-sub">${b.today.filter((a) => a.kind === "prazo").length} prazo(s)</p></div>
+        <div class="stat-card"><p class="stat-label">Próximos 7 dias</p><p class="stat-value">${b.week.length}</p><p class="stat-sub">${b.week.filter((a) => a.kind === "audiencia").length} audiência(s)</p></div>
+        <div class="stat-card"><p class="stat-label">Horas na semana</p><p class="stat-value">${esc(fmtMin(md.minutes))}</p><p class="stat-sub">lançadas no timesheet</p></div>
+      </div>
+      <div class="grid lg:grid-cols-3 gap-4 items-start">
+        <div class="card lg:col-span-2">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Minhas atividades</h3>
+          <div class="flex flex-wrap gap-1 mb-2">${chipHtml}</div>
+          <ul>${list.length ? list.map(mdRow).join("") : `<li class="py-6 text-sm text-brand-slate text-center">${empty}</li>`}</ul>
+        </div>
+        <div class="card">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Audiências da semana</h3>
+          <ul>${hearingHtml}</ul>
+        </div>
+      </div>`;
+  }
+
+  function mdPaint() {
+    const root = $("meudia-root");
+    if (root) root.innerHTML = md.loaded ? meuDiaHtml() : `<p class="text-sm text-brand-slate">Carregando…</p>`;
+  }
+
+  async function renderMeuDia() {
+    const root = $("meudia-root");
+    if (!root) return;
+    if (!md.wired) { wireMeuDia(root); md.wired = true; }
+    const token = ++md.token;
+    mdPaint();
+    try {
+      await loadMeuDia();
+    } catch (e) {
+      if (token === md.token) root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar suas atividades: ${esc(e.message || e)}</p>`;
+      return;
+    }
+    if (token === md.token) mdPaint();
+  }
+
+  async function completeFromHome(id) {
+    const a = md.acts.find((x) => x.id === id);
+    if (!a) return;
+    try {
+      const { error } = await db.from("process_activities").update({ status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }).eq("id", id);
+      if (error) throw error;
+      const label = (ACT_KINDS[a.kind] || ACT_KINDS.tarefa).done;
+      const h = await db.from("process_history").insert({ process_id: a.process_id, occurred_on: todayISO(), kind: "atividade", body: `${label} (${currentProfile?.full_name || "—"}) | ${a.title}` });
+      if (h.error) throw h.error;
+      md.acts = md.acts.filter((x) => x.id !== id);
+      mdPaint();
+    } catch (e) {
+      alert("Não foi possível concluir a atividade: " + (e.message || e));
+    }
+  }
+
+  // Abre um processo vindo do "Meu dia" ou do Timesheet; o "Voltar" retorna para onde a pessoa estava.
+  async function openFromHome(pid, kind, actId, backTo) {
+    goToPanel("processos", { skipRender: true });
+    ensureWired();
+    st.token++;
+    st.back = [];
+    st.folderId = null;
+    st.fromHome = backTo || "home";
+    if (!st.loaded) {
+      st.view = "list";
+      st.detail = null;
+      render();
+      try { await loadList(); } catch (e) { flash("Não foi possível carregar os processos: " + (e.message || e), "error"); return; }
+    }
+    st.view = "detail"; // assim o "Voltar" não passa pela lista
+    await openProcess(pid, kind === "ts" ? "timesheet" : "atividades");
+    if (!st.detail) return;
+    if (kind === "ts") $("ts-dur")?.focus();
+    else if (actId) openActForm(actId);
+    else if (kind) openActForm(null, kind);
+  }
+
+  // Escolher em qual processo ou caso criar a atividade (ou lançar horas).
+  function pickerListHtml() {
+    const q = norm(md.picker.q).trim();
+    const words = q.split(/\s+/).filter(Boolean);
+    const hay = (r) => norm(`${r.title} ${r.cnj_number || ""} ${r.client_name || ""}`);
+    const rows = st.list.filter((r) => r.status !== "arquivado" && words.every((w) => hay(r).includes(w))).slice(0, 8);
+    if (!st.list.length) return `<li class="text-sm text-brand-slate py-2">Carregando…</li>`;
+    if (!rows.length) return `<li class="text-sm text-brand-slate py-2">Nenhum processo ou caso encontrado.</li>`;
+    return rows.map((r) => `<li><button type="button" data-md-pick="${r.id}" class="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-100">
+      <span class="block text-sm font-medium text-brand-navy">${esc(r.title || "Sem título")}</span>
+      <span class="block text-xs text-brand-slate">${esc(r.cnj_number || KINDS[r.kind] || "")}${r.client_name ? " · " + esc(r.client_name) : ""}</span></button></li>`).join("");
+  }
+
+  async function openPicker(kind) {
+    md.picker = { kind, q: "" };
+    const host = $("home-picker");
+    if (!host) return;
+    const title = kind === "ts" ? "Lançar horas em qual processo ou caso?" : "Em qual processo ou caso?";
+    host.innerHTML = `
+      <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center p-4" data-md-pick-backdrop="1">
+        <div class="card w-full max-w-lg mt-16" role="dialog" aria-modal="true">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${esc(title)}</h3>
+          <input id="md-pick-q" type="search" placeholder="Buscar por nome, número ou cliente" class="${INPUT}" autocomplete="off" />
+          <ul id="md-pick-list" class="mt-2 max-h-72 overflow-y-auto">${st.loaded ? pickerListHtml() : `<li class="text-sm text-brand-slate py-2">Carregando…</li>`}</ul>
+          <div class="mt-3"><button type="button" data-md-pick-close="1" class="text-sm text-brand-slate underline">Cancelar</button></div>
+        </div>
+      </div>`;
+    $("md-pick-q")?.focus();
+    if (!st.loaded) {
+      try { await loadList(); } catch (e) { $("md-pick-list").innerHTML = `<li class="text-sm text-rose-700 py-2">Não foi possível carregar: ${esc(e.message || e)}</li>`; return; }
+      if (md.picker && $("md-pick-list")) $("md-pick-list").innerHTML = pickerListHtml();
+    }
+  }
+
+  function closePicker() {
+    md.picker = null;
+    const host = $("home-picker");
+    if (host) host.innerHTML = "";
+  }
+
+  function wirePicker() {
+    const host = $("home-picker");
+    if (!host || host.dataset.wired) return;
+    host.dataset.wired = "1";
+    host.addEventListener("input", (e) => {
+      if (e.target.id === "md-pick-q" && md.picker) {
+        md.picker.q = e.target.value;
+        const l = $("md-pick-list");
+        if (l) l.innerHTML = pickerListHtml();
+      }
+    });
+    host.addEventListener("click", (e) => {
+      const t = e.target;
+      const pick = t.closest("[data-md-pick]");
+      if (pick && md.picker) {
+        const kind = md.picker.kind;
+        const from = md.picker.from;
+        closePicker();
+        return void openFromHome(Number(pick.dataset.mdPick), kind, null, from);
+      }
+      if (t.closest("[data-md-pick-close]") || t.dataset.mdPickBackdrop) closePicker();
+    });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && md.picker) closePicker(); });
+  }
+
+  function wireMeuDia(root) {
+    wirePicker();
+    root.addEventListener("click", (e) => {
+      const t = e.target;
+      const f = t.closest("[data-md-filter]");
+      if (f) { md.filter = f.dataset.mdFilter; return mdPaint(); }
+      const done = t.closest("[data-md-done]");
+      if (done) return void completeFromHome(Number(done.dataset.mdDone));
+      const add = t.closest("[data-md-add]");
+      if (add) return void openPicker(add.dataset.mdAdd);
+      const op = t.closest("[data-md-open]");
+      if (op) {
+        const a = md.acts.find((x) => x.id === Number(op.dataset.mdOpen));
+        if (a) openFromHome(a.process_id, null, a.id);
+      }
+    });
+  }
+
+  // --- Timesheet geral: horas lançadas por mês, com acesso rápido ao processo ---
+  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], wired: false, loaded: false };
+  const MONTH_NAMES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
+
+  async function loadTimesheetMonth() {
+    const from = toISODate(new Date(tsv.y, tsv.m, 1));
+    const to = toISODate(new Date(tsv.y, tsv.m + 1, 0));
+    const [rows, people] = await Promise.all([
+      fetchAll(() => {
+        let q = db.from("process_timesheets").select("id,process_id,work_date,minutes,kind,description,user_id").gte("work_date", from).lte("work_date", to).order("work_date", { ascending: false }).order("id", { ascending: false });
+        if (tsv.who === "me") q = q.eq("user_id", currentUser?.id);
+        else if (tsv.who !== "all") q = q.eq("user_id", tsv.who);
+        return q;
+      }),
+      tsv.people.length ? Promise.resolve(tsv.people) : sb.from("profiles").select("id,full_name").order("full_name").then(({ data }) => data || []),
+    ]);
+    tsv.rows = rows;
+    tsv.people = people;
+    tsv.procs = await procTitles(rows.map((r) => r.process_id));
+    tsv.loaded = true;
+  }
+
+  function timesheetPageHtml() {
+    const nameOf = (id) => tsv.people.find((p) => p.id === id)?.full_name || "—";
+    const total = tsv.rows.reduce((n, r) => n + r.minutes, 0);
+    const days = new Set(tsv.rows.map((r) => r.work_date)).size;
+    const whoSel = isAdmin()
+      ? `<select id="tsv-who" class="${INPUT} sm:max-w-[14rem]"><option value="me" ${tsv.who === "me" ? "selected" : ""}>Meus lançamentos</option><option value="all" ${tsv.who === "all" ? "selected" : ""}>Toda a equipe</option>${tsv.people.map((p) => `<option value="${esc(p.id)}" ${tsv.who === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("")}</select>`
+      : "";
+    const showUser = tsv.who !== "me";
+    const body = tsv.rows.length
+      ? tsv.rows.map((r) => {
+          const p = tsv.procs.get(r.process_id);
+          return `<tr class="border-t border-slate-100 cursor-pointer hover:bg-slate-50" data-tsv-open="${r.process_id}">
+            <td class="py-2 pr-3 whitespace-nowrap text-brand-slate">${esc(formatDateBR(r.work_date))}</td>
+            <td class="py-2 pr-3"><span class="font-medium text-brand-navy">${esc(p?.title || "—")}</span>${r.kind ? `<span class="block text-xs text-brand-slate">${esc(r.kind)}</span>` : ""}</td>
+            <td class="py-2 pr-3 text-brand-slate">${esc(clip(r.description, 140))}</td>
+            ${showUser ? `<td class="py-2 pr-3 whitespace-nowrap text-brand-slate">${esc(nameOf(r.user_id))}</td>` : ""}
+            <td class="py-2 text-right whitespace-nowrap font-medium text-brand-navy">${esc(fmtMin(r.minutes))}</td></tr>`;
+        }).join("")
+      : `<tr><td colspan="5" class="py-6 text-center text-brand-slate">Nenhum lançamento neste mês.</td></tr>`;
+    return `
+      <div class="flex flex-wrap items-center gap-2 mb-4">
+        <button type="button" data-tsv-month="-1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Mês anterior">‹</button>
+        <span class="font-heading font-semibold text-brand-navy min-w-[9rem] text-center">${MONTH_NAMES[tsv.m]} ${tsv.y}</span>
+        <button type="button" data-tsv-month="1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Próximo mês">›</button>
+        ${whoSel}
+        <button type="button" data-tsv-add="1" class="btn-primary sm:ml-auto">+ Lançar horas</button>
+      </div>
+      <div class="grid grid-cols-2 gap-3 mb-4 max-w-md">
+        <div class="stat-card"><p class="stat-label">Total do mês</p><p class="stat-value">${esc(fmtMin(total))}</p><p class="stat-sub">${tsv.rows.length} lançamento(s)</p></div>
+        <div class="stat-card"><p class="stat-label">Dias com horas</p><p class="stat-value">${days}</p><p class="stat-sub">${days ? esc(fmtMin(Math.round(total / days))) + " por dia" : "—"}</p></div>
+      </div>
+      <div class="card overflow-x-auto">
+        <table class="w-full text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Data</th><th class="pb-2 pr-3">Processo ou caso</th><th class="pb-2 pr-3">Serviço</th>${showUser ? `<th class="pb-2 pr-3">Quem</th>` : ""}<th class="pb-2 text-right">Tempo</th></tr></thead>
+        <tbody>${body}</tbody></table>
+      </div>`;
+  }
+
+  async function renderTimesheet() {
+    const root = $("ts-root");
+    if (!root) return;
+    if (!tsv.wired) {
+      wirePicker();
+      root.addEventListener("click", (e) => {
+        const t = e.target;
+        const mo = t.closest("[data-tsv-month]");
+        if (mo) {
+          const d = new Date(tsv.y, tsv.m + Number(mo.dataset.tsvMonth), 1);
+          tsv.y = d.getFullYear(); tsv.m = d.getMonth();
+          return void refreshTimesheet();
+        }
+        if (t.closest("[data-tsv-add]")) { openPicker("ts"); if (md.picker) md.picker.from = "timesheet"; return; }
+        const op = t.closest("[data-tsv-open]");
+        if (op) openFromHome(Number(op.dataset.tsvOpen), "ts", null, "timesheet");
+      });
+      root.addEventListener("change", (e) => {
+        if (e.target.id === "tsv-who") { tsv.who = e.target.value; refreshTimesheet(); }
+      });
+      tsv.wired = true;
+    }
+    root.innerHTML = `<p class="text-sm text-brand-slate">Carregando…</p>`;
+    await refreshTimesheet();
+  }
+
+  async function refreshTimesheet() {
+    const root = $("ts-root");
+    try {
+      await loadTimesheetMonth();
+      root.innerHTML = timesheetPageHtml();
+    } catch (e) {
+      root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar o timesheet: ${esc(e.message || e)}</p>`;
+    }
+  }
+
+  window.renderMeuDia = renderMeuDia;
+  window.renderTimesheet = renderTimesheet;
 })();

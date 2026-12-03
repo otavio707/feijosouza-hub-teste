@@ -165,7 +165,11 @@ h1, h2, h3, .font-heading {
 
 /* ===== Só no site de TESTE ===== */
 .tile:not([data-goto="processos"]) { display: none !important; }
-.stat-card, #summary-fsa-card { display: none !important; }
+#home-office-section { display: none !important; }
+.main-nav { top: 1.7rem; }
+/* No teste, as áreas do escritório ficam desligadas para não mexer nos dados reais da equipe */
+#nav-office-menu .nav-menu-item { opacity: 0.45; pointer-events: none; }
+#nav-office-menu::after { content: "No teste, estas áreas ficam desligadas para não mexer nos dados reais."; display: block; padding: 0.5rem 0.65rem 0.25rem; font-size: 0.7rem; color: #9498A5; }
 #teste-banner {
   position: sticky; top: 0; z-index: 60; background: #b45309; color: #fff;
   text-align: center; font-size: 0.8rem; font-weight: 600; padding: 0.35rem 0.5rem; letter-spacing: 0.02em;
@@ -174,3 +178,50 @@ h1, h2, h3, .font-heading {
 /* menu "Adicionar" dos processos: sem a setinha padrão do navegador */
 details[data-proc-menu] > summary { list-style: none; }
 details[data-proc-menu] > summary::-webkit-details-marker { display: none; }
+
+/* ===== Menu principal ===== */
+.main-nav { display: none; background: #fff; border-bottom: 1px solid #E7EBF0; position: sticky; top: 0; z-index: 30; }
+.nav-item {
+  padding: 0.8rem 0.7rem; font-size: 0.875rem; font-weight: 500; color: #51606F; white-space: nowrap;
+  border-bottom: 2px solid transparent; display: inline-flex; align-items: center; gap: 0.4rem; transition: color 0.15s;
+}
+.nav-item:hover:not(:disabled) { color: #222E40; }
+.nav-item.is-active { color: #222E40; border-bottom-color: #222E40; }
+.nav-soon { cursor: default; }
+.nav-badge { font-size: 0.65rem; background: #F2F5F8; color: #9498A5; border-radius: 999px; padding: 0.05rem 0.5rem; }
+.nav-menu {
+  position: absolute; right: 0; top: 100%; width: 16.5rem; background: #fff; border: 1px solid #E7EBF0;
+  border-radius: 0.75rem; box-shadow: 0 10px 30px rgba(34, 46, 64, 0.15); padding: 0.4rem; z-index: 50;
+}
+.nav-menu-item { display: block; width: 100%; text-align: left; padding: 0.5rem 0.65rem; border-radius: 0.5rem; font-size: 0.875rem; color: #222E40; }
+.nav-menu-item:hover { background: #F2F5F8; }
+.nav-menu-item small { display: block; font-size: 0.7rem; color: #9498A5; }
+.bottom-nav {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; background: #fff; border-top: 1px solid #E7EBF0;
+  display: flex; justify-content: space-around; padding: 0.4rem 0 0.6rem;
+}
+.bottom-nav button { font-size: 0.65rem; color: #9498A5; text-align: center; flex: 1; }
+.bottom-nav button i { display: block; width: 1.25rem; height: 1.25rem; border-radius: 0.4rem; background: currentColor; opacity: 0.25; margin: 0 auto 0.15rem; }
+.bottom-nav button.is-active { color: #222E40; font-weight: 600; }
+#app-screen main { padding-bottom: 5.5rem; }
+@media (max-width: 767px) {
+  #nav-office-menu { position: fixed; left: 0.75rem; right: 0.75rem; bottom: 4.2rem; top: auto; width: auto; max-height: 70vh; overflow-y: auto; }
+}
+@media (min-width: 768px) {
+  .main-nav { display: block; }
+  .bottom-nav { display: none; }
+  #app-screen main { padding-bottom: 2rem; }
+}
+
+/* ===== Meu dia ===== */
+.md-chip { padding: 0.3rem 0.8rem; border-radius: 999px; font-size: 0.8125rem; color: #51606F; }
+.md-chip:hover { background: #F2F5F8; }
+.md-chip.is-on { background: #222E40; color: #fff; }
+.md-row { display: grid; grid-template-columns: 1.4rem 1fr auto; gap: 0.75rem; align-items: center; padding: 0.7rem 0; border-top: 1px solid #E7EBF0; }
+.md-row:first-child { border-top: 0; }
+.md-ck { width: 1.15rem; height: 1.15rem; border: 1.5px solid #9498A5; border-radius: 999px; background: #fff; transition: background 0.15s, border-color 0.15s; }
+.md-ck:hover { border-color: #067647; background: #ECFDF3; }
+.md-date { width: 2.6rem; text-align: center; background: #F4F3FF; color: #6941C6; border-radius: 0.6rem; padding: 0.25rem 0; font-family: "Quicksand", sans-serif; font-weight: 700; font-size: 0.95rem; line-height: 1.1; flex-shrink: 0; }
+.md-date small { display: block; font: 600 0.55rem "Poppins", sans-serif; text-transform: uppercase; }
+.md-late { background: #FEF3F2 !important; border-color: #FECDCA !important; }
+.md-late .stat-value { color: #B42318; }
