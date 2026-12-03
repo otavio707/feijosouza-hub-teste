@@ -2032,11 +2032,14 @@
     if (tsm.proc) {
       return `<div class="flex items-center gap-2 ${INPUT} !bg-slate-50"><span class="min-w-0 flex-1"><span class="block text-sm font-medium text-brand-navy truncate">${esc(tsm.proc.title || "Sem título")}</span><span class="block text-xs text-brand-slate truncate">${esc(tsm.proc.cnj_number || KINDS[tsm.proc.kind] || "")}</span></span><button type="button" data-tsm-clear="1" class="text-xs underline text-brand-slate">Trocar</button></div>`;
     }
+    return `<input id="tsm-pq" type="search" value="${esc(tsm.pq)}" placeholder="Encontre um processo, caso ou atendimento" autocomplete="off" class="${INPUT}" /><div id="tsm-plist">${tsmListHtml()}</div>`;
+  }
+
+  function tsmListHtml() {
     const rows = tsm.pOpen ? tsmProcRows() : [];
-    const list = tsm.pOpen
+    return tsm.pOpen
       ? `<ul class="absolute z-10 left-0 right-0 mt-1 max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-lg shadow-lg">${rows.length ? rows.map((r) => `<li><button type="button" data-tsm-pick="${r.id}" class="w-full text-left px-3 py-2 hover:bg-slate-100"><span class="block text-sm font-medium text-brand-navy">${esc(r.title || "Sem título")}</span><span class="block text-xs text-brand-slate">${esc(r.cnj_number || KINDS[r.kind] || "")}${r.client_name ? " · " + esc(r.client_name) : ""}</span></button></li>`).join("") : `<li class="px-3 py-2 text-sm text-brand-slate">Nenhum processo ou caso encontrado.</li>`}</ul>`
       : "";
-    return `<input id="tsm-pq" type="search" value="${esc(tsm.pq)}" placeholder="Encontre um processo, caso ou atendimento" autocomplete="off" class="${INPUT}" />${list}`;
   }
 
   function renderTsModal() {
@@ -2093,7 +2096,13 @@
     if (r) tsm.respId = r.value;
   }
 
-  const tsmPaintProc = () => { const h = $("tsm-proc"); if (h) h.innerHTML = tsmProcHtml(); };
+  const tsmPaintProc = () => {
+    const h = $("tsm-proc");
+    if (!h) return;
+    const pl = $("tsm-plist");
+    if (!tsm.proc && pl && $("tsm-pq")) pl.innerHTML = tsmListHtml();
+    else h.innerHTML = tsmProcHtml();
+  };
   const tsmErr = (t) => { tsm.err = t; const e = $("tsm-error"); if (e) { e.textContent = t; e.classList.toggle("hidden", !t); } };
 
   function wireTsModal(host) {
@@ -2105,8 +2114,7 @@
         if (t.dataset.f === "dur") { const el = $("tsm-total"); if (el) el.textContent = `${tsm.lines.length} timesheet(s) / ${hhmm(tsmTotal())}`; }
       } else if (t.id === "tsm-pq") {
         tsm.pq = t.value; tsm.pOpen = true;
-        const keep = t.selectionStart;
-        tsmPaintProc(); const q = $("tsm-pq"); if (q) { q.focus(); try { q.setSelectionRange(keep, keep); } catch (_) {} }
+        tsmPaintProc();
       } else if (t.id === "tsm-client") {
         tsm.client = t.value;
         if (tsm.proc && norm(tsm.proc.client_name || "") !== norm(t.value)) { tsm.proc = null; tsmPaintProc(); }
@@ -2119,7 +2127,7 @@
       else if (t.id === "tsm-client") { tsm.client = t.value; if (tsm.proc && norm(tsm.proc.client_name || "") !== norm(t.value)) { tsm.proc = null; } tsmPaintProc(); }
     });
     host.addEventListener("focusin", (e) => {
-      if (e.target.id === "tsm-pq" && !tsm.pOpen) { tsm.pOpen = true; tsmPaintProc(); const q = $("tsm-pq"); q?.focus(); }
+      if (e.target.id === "tsm-pq" && !tsm.pOpen) { tsm.pOpen = true; tsmPaintProc(); }
     });
     host.addEventListener("click", (e) => {
       const t = e.target;
