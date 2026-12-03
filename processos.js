@@ -517,7 +517,6 @@
         </div>
         <div class="flex gap-2 sm:ml-auto">
           <button type="button" data-proc="new-in-folder" class="btn-primary">Novo nesta pasta</button>
-          <button type="button" data-proc="go-back" class="text-sm text-brand-slate underline">${esc(backLabel())}</button>
         </div>
       </div>
       <div class="card !p-0 overflow-x-auto">
@@ -564,7 +563,6 @@
             </div>
           </details>
           <button type="button" data-proc="edit" class="text-sm underline text-brand-navy">Editar</button>
-          <button type="button" data-proc="go-back" class="text-sm text-brand-slate underline">${esc(backLabel())}</button>
         </div>
       </div>
       <div class="flex gap-2 mb-4 overflow-x-auto">${tabBtn("resumo", "Resumo")}${tabBtn("atividades", "Atividades", open.length || "")}${tabBtn("historico", "Histórico", d.history.length || "")}${tabBtn("timesheet", "Timesheet", totalMin ? fmtMin(totalMin) : "")}</div>`;
