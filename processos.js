@@ -770,11 +770,16 @@
 
   // ctx (opcional): { ctx: "agenda", processId, act, date } quando aberto fora da tela do processo.
   function openActForm(id, kind, ctx) {
+    if (kb.colsLoaded) return openActFormNow(id, kind, ctx);
+    return kbEnsureCols().catch(() => {}).then(() => openActFormNow(id, kind, ctx));
+  }
+
+  function openActFormNow(id, kind, ctx) {
     const where = ctx?.ctx || "detail";
     const pid = ctx && "processId" in ctx ? ctx.processId : st.openId;
     const extra = { after: ctx?.after || null, procTitle: ctx?.procTitle || "", backTo: ctx?.backTo || null };
     if (id == null) {
-      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "" }, error: null };
+      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "", kanban_column_id: ctx?.kbColumn || null }, error: null };
     } else {
       const a = ctx?.act || st.detail?.activities.find((x) => x.id === id);
       if (!a) return;
@@ -807,6 +812,7 @@
             ${fld("Prioridade", `<select id="af-prio" class="${INPUT} mt-1"><option value=""></option>${Object.entries(PRIORITIES).map(([key, l]) => `<option value="${key}" ${d.priority === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
             ${fld("Alerta (dias antes)", `<input id="af-alert" type="number" min="0" max="365" value="${esc(d.alert_days || 0)}" class="${INPUT} mt-1" />`)}
             ${fld("Responsável", `<select id="af-resp" class="${INPUT} mt-1">${respOpts}</select>`)}
+            ${d.kanban_column_id !== undefined && kb.cols.length ? fld("Quadro Kanban", kbSelectHtml(d.kanban_column_id || null, "af-kb", INPUT + " mt-1")) : ""}
             <div data-af-extra class="sm:col-span-2 ${extra}">${fld("Local ou link (opcional)", `<input id="af-loc" type="text" maxlength="300" value="${esc(d.location || "")}" class="${INPUT} mt-1" />`)}</div>
             <details class="sm:col-span-2"><summary class="text-xs text-brand-slate cursor-pointer select-none">Envolver mais pessoas${d.participants.length ? ` (${d.participants.length})` : ""}</summary><div class="grid sm:grid-cols-2 gap-1 mt-2">${parts}</div></details>
             ${fld("Observações", `<textarea id="af-notes" rows="3" maxlength="5000" class="${INPUT} mt-1">${esc(d.notes || "")}</textarea>`, "sm:col-span-2")}
@@ -826,6 +832,7 @@
     if (host.dataset.wired) return;
     host.dataset.wired = "1";
     host.addEventListener("change", (e) => {
+      if (e.target.id === "kb-move" && st.amodal?.onMove) return void st.amodal.onMove(e.target.value);
       if (e.target.id === "af-kind") {
         const k = ACT_KINDS[e.target.value] || ACT_KINDS.tarefa;
         const h = $("af-heading");
@@ -907,6 +914,7 @@
             ${tags ? `<div class="sm:col-span-2">${dd("Etiquetas", tags)}</div>` : ""}
             ${a.notes ? `<div class="sm:col-span-2"><dt class="text-xs text-brand-slate">Observações</dt><dd class="text-sm text-brand-navy mt-0.5 whitespace-pre-wrap break-words">${esc(a.notes)}</dd></div>` : ""}
           </dl>
+          ${m.extra ? m.extra() : ""}
           <div class="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" data-proc="act-edit" class="btn-primary">Editar</button>
             ${canc || !m.toggle ? "" : `<button type="button" data-proc="act-toggle" class="px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white">${done ? "Reabrir" : "Marcar como concluída"}</button>`}
@@ -918,7 +926,7 @@
 
   // ctx: { ctx: "detail"|"agenda", after, backTo, procTitle, toggle(id), getAct() }
   function openActDetails(a, ctx) {
-    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null };
+    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null, extra: ctx?.extra || null, onMove: ctx?.onMove || null };
     renderActModal();
   }
 
@@ -956,6 +964,7 @@
         location: kind === "prazo" ? null : nul(v("af-loc")),
         alert_days: alert, status: v("af-status") || "a_fazer",
         responsible_id: resp, participants, notes: nul(v("af-notes")),
+        ...($("af-kb") ? { kanban_column_id: v("af-kb") || null } : {}),
       },
     };
   }
@@ -2073,7 +2082,7 @@
   // Agenda: visões em lista, por dia, por semana e por mês, com os filtros do Astrea
   // --------------------------------------------------------------------------
 
-  const AG_COLS = "id,process_id,kind,title,due_date,due_time,end_date,end_time,status,priority,alert_days,location,notes,responsible_id,participants,created_by,tags,responsible_label,context_label,completed_at,completed_by";
+  const AG_COLS = "id,process_id,kind,title,due_date,due_time,end_date,end_time,status,priority,alert_days,location,notes,responsible_id,participants,created_by,tags,responsible_label,context_label,completed_at,completed_by,kanban_column_id";
   const AG_STATUS = { open: "Em aberto", done: "Concluídas", cancel: "Canceladas", all: "Todas" };
   const AG_ATTRIB = { resp: "Responsáveis", env: "Envolvidos", criou: "Quem criou" };
   const AG_PERIOD = { next30: "Atrasadas e próximos 30 dias", today: "Hoje", week: "Esta semana", month: "Este mês", all: "Todas as datas", custom: "Escolher datas…" };
@@ -2577,6 +2586,295 @@
     try { await ensurePeople(); } catch (e) { root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar a equipe: ${esc(e.message || e)}</p>`; return; }
     await agReload();
   }
+
+  // --------------------------------------------------------------------------
+  // Kanban: quadros Sherwood e Geral. Cada cartão é uma atividade da Agenda; a coluna fica gravada na atividade.
+  // Concluir uma atividade (em qualquer tela) leva o cartão para a coluna "Concluído", e arrastar para
+  // "Concluído" conclui a atividade: quem garante isso é o gatilho kanban_sync, no banco.
+  // --------------------------------------------------------------------------
+
+  const KB_COLS = AG_COLS;
+  const KB_DONE_DAYS = 7;
+  const kb = { boards: [], cols: [], colsLoaded: false, board: null, acts: [], loaded: false, token: 0, wired: false, person: "", kind: "", q: "", drag: null };
+
+  async function kbEnsureCols(force) {
+    if (kb.colsLoaded && !force) return;
+    const [b, c] = await Promise.all([
+      db.from("kanban_boards").select("id,slug,name,position").order("position"),
+      db.from("kanban_columns").select("id,board_id,name,position,is_done").order("position"),
+    ]);
+    if (b.error) throw b.error;
+    if (c.error) throw c.error;
+    kb.boards = b.data || [];
+    kb.cols = c.data || [];
+    kb.colsLoaded = true;
+    if (!kb.board || !kb.boards.some((x) => x.id === kb.board)) {
+      let saved = null;
+      try { saved = localStorage.getItem("hub-kanban-board"); } catch (e) { /* sem armazenamento: segue */ }
+      kb.board = (kb.boards.find((x) => x.slug === saved) || kb.boards[0] || {}).id || null;
+    }
+  }
+
+  const kbBoardCols = () => kb.cols.filter((c) => c.board_id === kb.board).sort((a, b) => a.position - b.position);
+  const kbFind = (id) => kb.acts.find((x) => x.id === id);
+
+  // Campo "Quadro Kanban" do formulário de atividade (coluna atual ou "Fora do Kanban").
+  function kbSelectHtml(current, id, cls) {
+    if (!kb.cols.length) return "";
+    const groups = kb.boards.map((b) => {
+      const opts = kb.cols.filter((c) => c.board_id === b.id && (!c.is_done || c.id === current)).sort((x, y) => x.position - y.position)
+        .map((c) => `<option value="${esc(c.id)}" ${c.id === current ? "selected" : ""}>${esc(c.name)}</option>`).join("");
+      return `<optgroup label="${esc(b.name)}">${opts}</optgroup>`;
+    }).join("");
+    return `<select id="${id}" class="${cls}"><option value="">Fora do Kanban</option>${groups}</select>`;
+  }
+
+  async function kbLoad() {
+    await kbEnsureCols();
+    const cols = kbBoardCols();
+    const openIds = cols.filter((c) => !c.is_done).map((c) => c.id);
+    const doneIds = cols.filter((c) => c.is_done).map((c) => c.id);
+    const since = new Date(Date.now() - KB_DONE_DAYS * 86400000).toISOString();
+    const [open, done] = await Promise.all([
+      openIds.length ? fetchAll(() => db.from("process_activities").select(KB_COLS).in("kanban_column_id", openIds).neq("status", "cancelada").order("due_date").order("id")) : [],
+      doneIds.length ? fetchAll(() => db.from("process_activities").select(KB_COLS).in("kanban_column_id", doneIds).gte("completed_at", since).order("due_date").order("id")) : [],
+    ]);
+    const acts = [...open, ...done];
+    const missing = [...new Set(acts.map((a) => a.process_id).filter((id) => id != null && !ag.procs.has(id)))];
+    if (missing.length) (await procTitles(missing)).forEach((p, id) => ag.procs.set(id, p));
+    kb.acts = acts;
+    kb.loaded = true;
+  }
+
+  function kbVisible(a) {
+    if (kb.kind && a.kind !== kb.kind) return false;
+    if (kb.person) {
+      const me = kb.person === "me" ? currentUser?.id : kb.person;
+      if (kb.person === "none") { if (a.responsible_id || (a.participants || []).length) return false; }
+      else if (a.responsible_id !== me && !(a.participants || []).includes(me)) return false;
+    }
+    const words = norm(kb.q).split(/\s+/).filter(Boolean);
+    if (words.length) {
+      const p = ag.procs.get(a.process_id);
+      const hay = norm(`${a.title} ${p?.title || ""} ${p?.cnj_number || ""} ${a.context_label || ""} ${a.responsible_label || ""} ${(a.tags || []).join(" ")}`);
+      if (!words.every((w) => hay.includes(w))) return false;
+    }
+    return true;
+  }
+
+  function kbCardHtml(a) {
+    const p = ag.procs.get(a.process_id);
+    const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || "";
+    const done = a.status === "concluida";
+    const late = !done && a.due_date < todayISO();
+    const d = daysUntil(a.due_date);
+    const when = d === 0 ? "Hoje" : d === 1 ? "Amanhã" : shortDate(a.due_date);
+    const t = timeOf(a);
+    const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
+    return `<div class="kb-card kb-k-${esc(a.kind)} ${done ? "is-done" : ""}" draggable="true" data-kb-card="${a.id}">
+      <div class="flex items-start gap-2">
+        <button type="button" data-kb-done="${a.id}" class="md-ck mt-0.5 shrink-0 ${done ? "is-checked" : ""}" aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${done ? "Concluída. Clique para reabrir" : "Marcar como concluída"}"></button>
+        <p class="kb-title ${done ? "line-through" : ""}">${esc(a.title)}</p>
+      </div>
+      ${sub ? `<p class="kb-sub">${esc(sub)}</p>` : ""}
+      <div class="kb-foot">
+        <span class="ag-avs">${agAvatars(a)}</span>
+        <span class="flex items-center gap-1.5">${prio}<span class="kb-date ${late ? "is-late" : ""}">${esc(when)}${t ? " " + esc(t) : ""}</span></span>
+      </div>
+    </div>`;
+  }
+
+  function kbBoardHtml() {
+    if (!kb.loaded) return `<p class="text-sm text-brand-slate">Carregando…</p>`;
+    const cols = kbBoardCols();
+    if (!cols.length) return `<div class="card py-8 text-center text-sm text-brand-slate">Este quadro ainda não tem colunas.</div>`;
+    const html = cols.map((c) => {
+      let list = kb.acts.filter((a) => a.kanban_column_id === c.id && kbVisible(a));
+      list = c.is_done ? list.sort((x, y) => String(y.completed_at || "").localeCompare(String(x.completed_at || ""))) : list.sort(actCmp);
+      return `<section class="kb-col" data-kb-col="${esc(c.id)}">
+        <header class="kb-colhead">
+          <h3 class="kb-colname">${esc(c.name)}</h3>
+          <span class="kb-count">${list.length}</span>
+          ${c.is_done ? "" : `<button type="button" data-kb-new="${esc(c.id)}" class="ag-plus ml-auto" title="Nova atividade nesta coluna" aria-label="Nova atividade nesta coluna">+</button>`}
+        </header>
+        ${c.is_done ? `<p class="text-[11px] text-brand-slate px-1 pb-1">Concluídas nos últimos ${KB_DONE_DAYS} dias</p>` : ""}
+        <div class="kb-body">${list.length ? list.map(kbCardHtml).join("") : `<p class="kb-empty">Arraste cartões para cá</p>`}</div>
+      </section>`;
+    }).join("");
+    return `<div class="kb-board">${html}</div>`;
+  }
+
+  function kbToolbarHtml() {
+    const tabs = kb.boards.map((b) => `<button type="button" data-kb-board="${esc(b.id)}" class="md-chip ${b.id === kb.board ? "is-on" : ""}">${esc(b.name)}</button>`).join("");
+    const people = st.people.map((p) => `<option value="${esc(p.id)}" ${kb.person === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
+    const kinds = Object.entries(ACT_KINDS).map(([k, v]) => `<option value="${k}" ${kb.kind === k ? "selected" : ""}>${esc(v.label)}</option>`).join("");
+    return `<div class="flex flex-wrap items-center gap-2 mb-3">
+      <div class="flex gap-2">${tabs}</div>
+      <select id="kb-person" class="ag-filter" aria-label="Pessoa"><option value="">Todas as pessoas</option><option value="me" ${kb.person === "me" ? "selected" : ""}>Eu</option>${people}<option value="none" ${kb.person === "none" ? "selected" : ""}>Sem responsável</option></select>
+      <select id="kb-kind" class="ag-filter" aria-label="Tipo"><option value="">Todos os tipos</option>${kinds}</select>
+      <input id="kb-q" type="search" value="${esc(kb.q)}" placeholder="Buscar" class="${INPUT} !w-44 !rounded-full" autocomplete="off" />
+    </div>`;
+  }
+
+  function kbPaintToolbar() { const el = $("kb-toolbar"); if (el) el.innerHTML = kbToolbarHtml(); }
+  function kbPaintBoard() {
+    const el = $("kb-body");
+    if (!el) return;
+    // Mantém a rolagem horizontal e a de cada coluna ao redesenhar.
+    const board = el.querySelector(".kb-board");
+    const x = board ? board.scrollLeft : 0;
+    const ys = [...el.querySelectorAll(".kb-body")].map((b) => b.scrollTop);
+    el.innerHTML = kbBoardHtml();
+    const nb = el.querySelector(".kb-board");
+    if (nb) nb.scrollLeft = x;
+    el.querySelectorAll(".kb-body").forEach((b, i) => { b.scrollTop = ys[i] || 0; });
+  }
+
+  async function kbReload() {
+    const token = ++kb.token;
+    kb.loaded = false;
+    kbPaintToolbar();
+    kbPaintBoard();
+    try { await kbLoad(); } catch (e) {
+      if (token === kb.token) { const b = $("kb-body"); if (b) b.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar o Kanban: ${esc(e.message || e)}</p>`; }
+      return;
+    }
+    if (token === kb.token) { kbPaintToolbar(); kbPaintBoard(); }
+  }
+
+  // Aplica o que o banco devolveu (inclui a coluna e a situação acertadas pelo gatilho).
+  function kbApply(a, data) {
+    Object.assign(a, data);
+    if (!kbBoardCols().some((c) => c.id === a.kanban_column_id)) kb.acts = kb.acts.filter((x) => x.id !== a.id);
+  }
+
+  async function kbMove(id, colId) {
+    const a = kbFind(id);
+    colId = colId || null;
+    if (!a || (a.kanban_column_id || null) === colId) return;
+    const wasDone = a.status === "concluida";
+    try {
+      const { data, error } = await db.from("process_activities").update({ kanban_column_id: colId }).eq("id", id).select(KB_COLS).single();
+      if (error) throw error;
+      kbApply(a, data);
+      if (data.status === "concluida" && !wasDone) await logCompletion(data, data.process_id).catch(() => {});
+      kbPaintBoard();
+    } catch (e) {
+      flash("Não foi possível mover o cartão: " + (e.message || e), "error");
+      kbReload();
+    }
+  }
+
+  async function kbToggle(id) {
+    const a = kbFind(id);
+    if (!a || a.status === "cancelada") return;
+    const done = a.status !== "concluida";
+    const patch = done
+      ? { status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }
+      : { status: "a_fazer", completed_at: null, completed_by: null };
+    try {
+      const { data, error } = await db.from("process_activities").update(patch).eq("id", id).select(KB_COLS).single();
+      if (error) throw error;
+      if (done) await logCompletion(a, a.process_id).catch(() => {});
+      // O cartão muda de coluna sozinho (gatilho do banco), mas não some da tela de um clique só: fica na coluna nova.
+      Object.assign(a, data);
+      kbPaintBoard();
+    } catch (e) {
+      flash("Não foi possível atualizar a atividade: " + (e.message || e), "error");
+    }
+  }
+
+  async function kbOpen(id) {
+    const a = kbFind(id);
+    if (!a) return;
+    try { await ensurePeople(); } catch (e) { return flash("Não foi possível abrir a atividade: " + (e.message || e), "error"); }
+    const p = ag.procs.get(a.process_id);
+    openActDetails(a, {
+      ctx: "agenda", after: kbReload, backTo: "kanban", procTitle: p?.title || a.context_label || "", toggle: kbToggle,
+      getAct: () => kbFind(id) || a,
+      extra: () => `<label class="text-xs text-brand-slate block mt-4">Coluna do Kanban${kbSelectHtml((kbFind(id) || a).kanban_column_id || null, "kb-move", INPUT + " mt-1")}</label>`,
+      onMove: async (val) => { await kbMove(id, val); if (st.amodal && st.amodal.id === id) renderActModal(); },
+    });
+  }
+
+  async function kbNew(colId) {
+    try { await ensurePeople(); } catch (e) { return flash("Não foi possível abrir o formulário: " + (e.message || e), "error"); }
+    await openPicker("tarefa", {
+      allowNone: true,
+      onPick: (pid) => {
+        const p = pid ? st.list.find((r) => r.id === pid) : null;
+        openActForm(null, "tarefa", { ctx: "agenda", processId: pid, procTitle: p?.title || "", after: kbReload, backTo: "kanban", kbColumn: colId });
+      },
+    });
+  }
+
+  function kbClearOver() { document.querySelectorAll(".kb-col.is-over").forEach((c) => c.classList.remove("is-over")); }
+
+  function wireKanban(root) {
+    root.addEventListener("click", (e) => {
+      const t = e.target;
+      const bd = t.closest("[data-kb-board]");
+      if (bd) {
+        kb.board = bd.dataset.kbBoard;
+        try { localStorage.setItem("hub-kanban-board", (kb.boards.find((b) => b.id === kb.board) || {}).slug || ""); } catch (err) { /* sem armazenamento: segue */ }
+        return void kbReload();
+      }
+      const nw = t.closest("[data-kb-new]");
+      if (nw) return void kbNew(nw.dataset.kbNew);
+      const dn = t.closest("[data-kb-done]");
+      if (dn) return void kbToggle(Number(dn.dataset.kbDone));
+      const cd = t.closest("[data-kb-card]");
+      if (cd) return void kbOpen(Number(cd.dataset.kbCard));
+    });
+    root.addEventListener("change", (e) => {
+      if (e.target.id === "kb-person") { kb.person = e.target.value; return kbPaintBoard(); }
+      if (e.target.id === "kb-kind") { kb.kind = e.target.value; return kbPaintBoard(); }
+    });
+    root.addEventListener("input", (e) => {
+      if (e.target.id === "kb-q") { kb.q = e.target.value; kbPaintBoard(); }
+    });
+    // Arrastar e soltar (computador). No celular, a coluna se troca nos detalhes do cartão.
+    root.addEventListener("dragstart", (e) => {
+      const c = e.target.closest("[data-kb-card]");
+      if (!c) return;
+      kb.drag = Number(c.dataset.kbCard);
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", String(kb.drag)); } catch (err) { /* ok */ }
+      c.classList.add("is-drag");
+    });
+    root.addEventListener("dragend", (e) => {
+      kb.drag = null;
+      e.target.closest?.("[data-kb-card]")?.classList.remove("is-drag");
+      kbClearOver();
+    });
+    root.addEventListener("dragover", (e) => {
+      const col = e.target.closest("[data-kb-col]");
+      if (!col || kb.drag == null) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (!col.classList.contains("is-over")) { kbClearOver(); col.classList.add("is-over"); }
+    });
+    root.addEventListener("drop", (e) => {
+      const col = e.target.closest("[data-kb-col]");
+      if (!col || kb.drag == null) return;
+      e.preventDefault();
+      const id = kb.drag;
+      kb.drag = null;
+      kbClearOver();
+      kbMove(id, col.dataset.kbCol);
+    });
+  }
+
+  async function renderKanban() {
+    const root = $("kanban-root");
+    if (!root) return;
+    if (!kb.wired) { wireKanban(root); wirePicker(); kb.wired = true; }
+    root.innerHTML = `<div id="kb-toolbar"></div><div id="kb-body"></div>`;
+    try { await ensurePeople(); await kbEnsureCols(); } catch (e) { root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar o Kanban: ${esc(e.message || e)}</p>`; return; }
+    await kbReload();
+  }
+
+  window.renderKanban = renderKanban;
 
   window.renderAgenda = renderAgenda;
   window.renderMeuDia = renderMeuDia;
