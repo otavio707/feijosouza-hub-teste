@@ -93,6 +93,7 @@ async function enterApp(user) {
 
   setupNav();
   markNav("home");
+  hubInit();
   // Carrega os feriados extras (recesso, municipais) ANTES de tudo o que
   // depende de contar dias úteis (dashboard, férias, saldo do perfil).
   await loadHolidays();
@@ -127,6 +128,72 @@ async function ensureProfileLoaded(user) {
 // ----------------------------------------------------------------------------
 // Navegação (landing page + telas em "quadrados")
 // ----------------------------------------------------------------------------
+
+// ----------------------------------------------------------------------------
+// Histórico do navegador: a setinha de voltar do navegador (e do celular) leva
+// à tela anterior do Hub, em vez de sair do site. Cada passo guarda a tela e,
+// em Processos, a pasta/processo aberto.
+// ----------------------------------------------------------------------------
+
+const hub = { idx: 0, cur: null };
+const hubKey = (s) => JSON.stringify({ ...s, idx: 0, scrollY: 0 });
+
+function hubUrl(s) {
+  let h = "#" + s.panel;
+  if (s.panel === "processos" && s.view === "detail" && s.openId) h += "/" + s.openId;
+  else if (s.panel === "processos" && s.view === "folder") h += "/pasta";
+  return location.pathname + location.search + h;
+}
+
+function hubInit() {
+  if (hub.cur) return;
+  hub.idx = 0;
+  hub.cur = { hub: true, idx: 0, panel: "home" };
+  try { history.replaceState(hub.cur, "", hubUrl(hub.cur)); } catch (e) { /* sem histórico: segue sem a setinha */ }
+}
+
+function hubReset() { hub.idx = 0; hub.cur = null; }
+
+function hubPush(state) {
+  if (!hub.cur) return;
+  const next = { hub: true, ...state };
+  if (hubKey(hub.cur) === hubKey(next)) return;
+  try {
+    // Guarda onde a tela estava rolada, para voltar ao mesmo ponto.
+    hub.cur = { ...hub.cur, scrollY: window.scrollY };
+    history.replaceState(hub.cur, "", hubUrl(hub.cur));
+    hub.idx += 1;
+    next.idx = hub.idx;
+    hub.cur = next;
+    history.pushState(next, "", hubUrl(next));
+  } catch (e) { /* ignora */ }
+}
+
+function hubCanBack() { return hub.idx > 0; }
+
+window.addEventListener("popstate", (e) => {
+  const s = e.state;
+  if (!s || !s.hub || typeof currentUser === "undefined" || !currentUser) return;
+  // Com uma caixa aberta, a setinha só fecha a caixa e a pessoa continua na mesma tela.
+  if (hub.skip) { hub.skip = false; hub.idx = s.idx || 0; hub.cur = s; return; }
+  if (window.hubModalOpen && window.hubModalOpen()) {
+    window.hubCloseModals();
+    hub.skip = true;
+    history.forward();
+    return;
+  }
+  hub.idx = s.idx || 0;
+  hub.cur = s;
+  if (window.hubCloseModals) window.hubCloseModals();
+  const restoreScroll = () => setTimeout(() => window.scrollTo({ top: s.scrollY || 0, behavior: "instant" }), 60);
+  if (s.panel === "processos" && window.restoreProcesses) {
+    goToPanel("processos", { skipRender: true, noPush: true });
+    window.restoreProcesses(s).then(restoreScroll).catch((err) => console.error("Processos:", err));
+    return;
+  }
+  goToPanel(s.panel, { noPush: true });
+  restoreScroll();
+});
 
 let navWired = false;
 
@@ -179,6 +246,8 @@ function goToPanel(key, opts) {
   if (key === "comercial" && window.renderCrm) window.renderCrm().catch((e) => console.error("Comercial:", e));
   if (key === "processos" && window.renderProcesses) window.renderProcesses().catch((e) => console.error("Processos:", e));
   if (key === "financeiro" && window.renderFinance) window.renderFinance().catch((e) => console.error("Financeiro:", e));
+  // Cada tela visitada vira um passo do histórico (menos quando o próprio navegador está voltando).
+  if (!opts?.noPush) hubPush({ panel: key, ...(key === "processos" && window.procSnapshot ? window.procSnapshot() : {}) });
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 

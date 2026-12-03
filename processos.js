@@ -1410,6 +1410,8 @@
   }
 
   function goBack() {
+    // Com histórico do navegador, o "Voltar" do Hub e a setinha do navegador fazem a mesma coisa.
+    if (typeof hubCanBack === "function" && hubCanBack()) { history.back(); return true; }
     const prev = st.back.pop();
     if (!prev) {
       if (st.fromHome) {
@@ -1432,6 +1434,43 @@
     return true;
   }
 
+  // Foto do ponto em que a pessoa está em Processos; o histórico do navegador guarda uma por passo.
+  window.procSnapshot = () => ({
+    view: st.view, folderId: st.folderId, openId: st.view === "detail" ? st.openId : null, tab: st.tab, page: st.page,
+    fromHome: st.fromHome, back: st.back.map((b) => ({ ...b })),
+  });
+  const hubPushProc = () => { if (typeof hubPush === "function") hubPush({ panel: "processos", ...window.procSnapshot() }); };
+
+  window.hubModalOpen = () => !!(st.modal || st.amodal || md.picker);
+  window.hubCloseModals = () => {
+    if (st.modal) { st.modal = null; renderModal(); }
+    if (st.amodal) { st.amodal = null; renderActModal(); }
+    if (md.picker) closePicker();
+  };
+
+  // Chamado quando a pessoa usa a setinha do navegador (ou avança) e o destino é uma tela de Processos.
+  window.restoreProcesses = async (s) => {
+    ensureWired();
+    st.token++;
+    st.modal = null;
+    st.back = (s.back || []).map((b) => ({ ...b }));
+    st.fromHome = s.fromHome || null;
+    st.page = s.page || 0;
+    st.folderId = s.folderId || null;
+    if (s.view === "detail" && s.openId) {
+      if (!st.loaded) { st.view = "list"; st.detail = null; render(); try { await loadList(); } catch (e) { flash("Não foi possível carregar os processos: " + (e.message || e), "error"); return; } }
+      st.view = "detail"; // evita empilhar de novo
+      await openProcess(s.openId, s.tab, true);
+    } else if (s.view === "folder") {
+      st.view = "folder"; st.detail = null; render();
+      try { await loadList(); } catch (e) { flash("Não foi possível carregar os processos: " + (e.message || e), "error"); return; }
+      st.view = "folder"; render();
+    } else {
+      await renderProcesses();
+      st.back = (s.back || []).map((b) => ({ ...b }));
+    }
+  };
+
   function openFolder(id) {
     if (st.view !== "folder" || st.folderId !== id) pushBack();
     st.view = "folder";
@@ -1439,9 +1478,10 @@
     st.detail = null;
     render();
     window.scrollTo({ top: 0 });
+    hubPushProc();
   }
 
-  async function openProcess(id, tab) {
+  async function openProcess(id, tab, noPush) {
     if (st.view !== "detail") pushBack();
     st.view = "detail";
     st.openId = id;
@@ -1449,6 +1489,7 @@
     st.hKind = ""; st.hQ = ""; st.hShown = 50;
     st.detail = null;
     render();
+    if (!noPush) hubPushProc();
     try {
       await loadDetail(id);
     } catch (e) {
