@@ -318,3 +318,5 @@ details[data-proc-menu] > summary::-webkit-details-marker { display: none; }
   .kb-col { flex-basis: 82vw; width: 82vw; }
   .kb-body { max-height: none; }
 }
+#panel-kanban { width: calc(100vw - 2rem); margin-left: calc(50% - 50vw + 1rem); }
+@media (min-width: 768px) { #panel-kanban .kb-col { flex: 1 0 15.5rem; width: auto; max-width: 22rem; } }

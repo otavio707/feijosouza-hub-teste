@@ -2619,10 +2619,10 @@
   const kbFind = (id) => kb.acts.find((x) => x.id === id);
 
   // Campo "Quadro Kanban" do formulário de atividade (coluna atual ou "Fora do Kanban").
-  function kbSelectHtml(current, id, cls) {
+  function kbSelectHtml(current, id, cls, withDone) {
     if (!kb.cols.length) return "";
     const groups = kb.boards.map((b) => {
-      const opts = kb.cols.filter((c) => c.board_id === b.id && (!c.is_done || c.id === current)).sort((x, y) => x.position - y.position)
+      const opts = kb.cols.filter((c) => c.board_id === b.id && (withDone || !c.is_done || c.id === current)).sort((x, y) => x.position - y.position)
         .map((c) => `<option value="${esc(c.id)}" ${c.id === current ? "selected" : ""}>${esc(c.name)}</option>`).join("");
       return `<optgroup label="${esc(b.name)}">${opts}</optgroup>`;
     }).join("");
@@ -2792,7 +2792,7 @@
     openActDetails(a, {
       ctx: "agenda", after: kbReload, backTo: "kanban", procTitle: p?.title || a.context_label || "", toggle: kbToggle,
       getAct: () => kbFind(id) || a,
-      extra: () => `<label class="text-xs text-brand-slate block mt-4">Coluna do Kanban${kbSelectHtml((kbFind(id) || a).kanban_column_id || null, "kb-move", INPUT + " mt-1")}</label>`,
+      extra: () => `<label class="text-xs text-brand-slate block mt-4">Coluna do Kanban${kbSelectHtml((kbFind(id) || a).kanban_column_id || null, "kb-move", INPUT + " mt-1", true)}</label>`,
       onMove: async (val) => { await kbMove(id, val); if (st.amodal && st.amodal.id === id) renderActModal(); },
     });
   }
