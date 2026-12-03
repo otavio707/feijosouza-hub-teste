@@ -117,6 +117,7 @@
     list: [],
     parties: [],
     people: [],
+    peopleAll: [],
     folders: [],
     actions: [],
     subjects: [],
@@ -148,7 +149,13 @@
   const esc = (v) => escapeHtml(v == null ? "" : String(v));
   const isAdmin = () => !!currentProfile?.is_admin;
   const norm = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
-  const personName = (id) => st.people.find((p) => p.id === id)?.full_name || "";
+  const personName = (id) => (st.peopleAll.length ? st.peopleAll : st.people).find((p) => p.id === id)?.full_name || "";
+  // Quem já saiu do escritório (left_at) não aparece nas listas de escolha, mas o nome continua valendo no histórico.
+  const isActivePerson = (p) => !p.left_at || p.left_at > todayISO();
+  function setPeople(rows) {
+    st.peopleAll = rows || [];
+    st.people = st.peopleAll.filter(isActivePerson);
+  }
   const folderName = (r) => st.folders.find((f) => f.id === r.folder_id)?.name || r.folder || "";
   const initials = (name) => String(name || "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   const money = (v) => (v == null || v === "" ? "—" : Number(v).toLocaleString("pt-BR", { style: "currency", currency: "BRL" }));
@@ -197,7 +204,7 @@
           .order("id")
       ),
       fetchAll(() => db.from("process_parties").select("id,process_id,name,is_client").order("id")),
-      sb.from("profiles").select("id,full_name").order("full_name").then(({ data, error }) => {
+      sb.from("profiles").select("id,full_name,left_at").order("full_name").then(({ data, error }) => {
         if (error) throw error;
         return data || [];
       }),
@@ -208,7 +215,7 @@
     ]);
     st.list = list;
     st.parties = parties;
-    st.people = people;
+    setPeople(people);
     st.folders = folders.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.actions = actions.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.openActs = openActs;
@@ -291,6 +298,12 @@
   const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
 
   const todayISO = () => toISODate(new Date());
+  const OPEN_ST = ["a_fazer", "em_andamento"];
+  const isOpenSt = (a) => OPEN_ST.includes(a.status);
+  const midnightDate = () => new Date(todayISO() + "T00:00:00");
+  // Concluída hoje: continua visível, riscada, até o fim do dia.
+  const doneToday = (a) => a.status === "concluida" && !!a.completed_at && new Date(a.completed_at) >= midnightDate();
+  const OPEN_OR_DONE_TODAY = () => `status.in.(a_fazer,em_andamento),and(status.eq.concluida,completed_at.gte.${midnightDate().toISOString()})`;
   const clip = (s, n) => { const t = String(s || "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n).trimEnd() + "…" : t; };
   function daysUntil(iso) {
     return Math.round((new Date(iso + "T00:00:00") - new Date(todayISO() + "T00:00:00")) / 86400000);
@@ -625,9 +638,12 @@
   }
 
   function activitiesHtml(d) {
-    const open = d.activities.filter((a) => a.status !== "concluida").sort((a, b) => (a.due_date + (a.due_time || "")).localeCompare(b.due_date + (b.due_time || "")));
-    const done = d.activities.filter((a) => a.status === "concluida").sort((a, b) => b.due_date.localeCompare(a.due_date));
-    const list = st.actFilter === "concluidas" ? done : open;
+    const byDue = (a, b) => (a.due_date + (a.due_time || "")).localeCompare(b.due_date + (b.due_time || ""));
+    const open = d.activities.filter(isOpenSt).sort(byDue);
+    const done = d.activities.filter((a) => !isOpenSt(a)).sort((a, b) => b.due_date.localeCompare(a.due_date));
+    // Quem acabou de concluir continua vendo a atividade (riscada) em "Em aberto" até o fim do dia.
+    const openShown = d.activities.filter((a) => isOpenSt(a) || doneToday(a)).sort(byDue);
+    const list = st.actFilter === "concluidas" ? done : openShown;
     const seg = (k, l) => `<button type="button" data-act-filter="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.actFilter === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}</button>`;
     const rows = list.length
       ? list.map((a) => `
@@ -1587,8 +1603,8 @@
     const [acts, ts] = await Promise.all([
       fetchAll(() =>
         db.from("process_activities")
-          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants,context_label")
-          .in("status", ["a_fazer", "em_andamento"])
+          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants,context_label,completed_at")
+          .or(OPEN_OR_DONE_TODAY())
           .or(`responsible_id.eq.${uid},participants.cs.{${uid}}`)
           .order("due_date").order("id")
       ),
@@ -1601,21 +1617,24 @@
     md.loaded = true;
   }
 
-  function mdBuckets() {
-    const late = md.acts.filter((a) => daysUntil(a.due_date) < 0);
-    const today = md.acts.filter((a) => daysUntil(a.due_date) === 0);
-    const week = md.acts.filter((a) => { const d = daysUntil(a.due_date); return d >= 1 && d <= 7; });
-    const prazos = md.acts.filter((a) => a.kind === "prazo");
+  // withDone: inclui as concluídas hoje (aparecem riscadas na lista, mas não entram nas contagens).
+  function mdBuckets(withDone) {
+    const src = withDone ? md.acts : md.acts.filter(isOpenSt);
+    const late = src.filter((a) => daysUntil(a.due_date) < 0);
+    const today = src.filter((a) => daysUntil(a.due_date) === 0);
+    const week = src.filter((a) => { const d = daysUntil(a.due_date); return d >= 1 && d <= 7; });
+    const prazos = src.filter((a) => a.kind === "prazo");
     return { late, today, week, prazos };
   }
 
   function mdRow(a) {
     const p = md.procs.get(a.process_id);
     const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || (a.process_id ? "" : "Sem processo");
-    return `<li class="md-row">
-      <button type="button" data-md-done="${a.id}" class="md-ck" aria-label="Marcar como concluída" title="Marcar como concluída"></button>
+    const done = a.status === "concluida";
+    return `<li class="md-row ${done ? "is-done" : ""}">
+      <button type="button" data-md-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${done ? "Concluída hoje. Clique para reabrir" : "Marcar como concluída"}"></button>
       <div class="min-w-0 cursor-pointer" data-md-open="${a.id}">
-        <p class="text-sm font-medium text-brand-navy">${actBadge(a.kind)} ${esc(a.title)}</p>
+        <p class="text-sm font-medium text-brand-navy ${done ? "line-through" : ""}">${actBadge(a.kind)} ${esc(a.title)}</p>
         <p class="text-xs text-brand-slate truncate">${esc(sub)}</p>
       </div>
       <div class="text-right text-xs whitespace-nowrap" data-md-open="${a.id}">
@@ -1626,7 +1645,8 @@
   }
 
   function meuDiaHtml() {
-    const b = mdBuckets();
+    const b = mdBuckets(false);
+    const L = mdBuckets(true);
     const first = (currentProfile?.full_name || "").trim().split(/\s+/)[0] || "";
     const h = new Date().getHours();
     const hello = (h < 12 ? "Bom dia" : h < 18 ? "Boa tarde" : "Boa noite") + (first ? ", " + first : "");
@@ -1637,11 +1657,11 @@
     if (b.late.length) bits.push(`${b.late.length} ${b.late.length === 1 ? "atrasada" : "atrasadas"}`);
     const filter = md.filter || (b.late.length ? "late" : b.today.length ? "today" : "week");
     const chips = [["late", "Atrasadas", b.late], ["today", "Hoje", b.today], ["week", "Próximos 7 dias", b.week], ["prazos", "Só prazos", b.prazos]];
-    const list = (chips.find(([k]) => k === filter) || chips[0])[2];
+    const list = L[(chips.find(([k]) => k === filter) || chips[0])[0]];
     const chipHtml = chips.map(([k, l, arr]) => `<button type="button" data-md-filter="${k}" class="md-chip ${filter === k ? "is-on" : ""}">${l} ${arr.length}</button>`).join("");
     const quick = [["prazo", "+ Prazo"], ["audiencia", "+ Audiência"], ["tarefa", "+ Tarefa"], ["ts", "+ Lançar horas"]]
       .map(([k, l], i) => `<button type="button" data-md-add="${k}" class="${i === 0 ? "btn-primary" : "px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white"}">${l}</button>`).join("");
-    const hearings = md.acts.filter((a) => a.kind === "audiencia" && daysUntil(a.due_date) >= 0 && daysUntil(a.due_date) <= 7);
+    const hearings = md.acts.filter((a) => a.kind === "audiencia" && isOpenSt(a) && daysUntil(a.due_date) >= 0 && daysUntil(a.due_date) <= 7);
     const hearingHtml = hearings.length
       ? hearings.map((a) => {
           const dt = new Date(a.due_date + "T00:00:00");
@@ -1652,7 +1672,7 @@
             <p class="text-xs text-brand-slate truncate">${esc(p?.title || "")}${timeOf(a) ? " · " + esc(timeOf(a)) : ""}</p></div></li>`;
         }).join("")
       : `<li class="text-sm text-brand-slate">Nenhuma audiência nos próximos 7 dias.</li>`;
-    const empty = md.acts.length
+    const empty = md.acts.some(isOpenSt)
       ? "Nada neste filtro."
       : "Você não tem atividades em aberto. Use os botões acima para criar um prazo, uma audiência ou uma tarefa em um processo ou caso.";
     return `
@@ -1700,18 +1720,24 @@
     if (token === md.token) mdPaint();
   }
 
+  // Concluir (ou reabrir, se foi sem querer): a linha não some, fica riscada até o fim do dia.
   async function completeFromHome(id) {
     const a = md.acts.find((x) => x.id === id);
     if (!a) return;
+    const reopen = a.status === "concluida";
     try {
-      const { error } = await db.from("process_activities").update({ status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }).eq("id", id);
+      const patch = reopen
+        ? { status: "a_fazer", completed_at: null, completed_by: null }
+        : { status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null };
+      const { error } = await db.from("process_activities").update(patch).eq("id", id);
       if (error) throw error;
+      if (reopen) { Object.assign(a, patch); return mdPaint(); }
       const label = (ACT_KINDS[a.kind] || ACT_KINDS.tarefa).done;
       if (a.process_id) {
         const h = await db.from("process_history").insert({ process_id: a.process_id, occurred_on: todayISO(), kind: "atividade", body: `${label} (${currentProfile?.full_name || "—"}) | ${a.title}` });
         if (h.error) throw h.error;
       }
-      md.acts = md.acts.filter((x) => x.id !== id);
+      Object.assign(a, patch);
       mdPaint();
     } catch (e) {
       alert("Não foi possível concluir a atividade: " + (e.message || e));
@@ -1938,14 +1964,14 @@
   const AG_VIEWS = { list: "Em lista", day: "Por dia", week: "Por semana", month: "Por mês" };
   const ag = {
     view: "list", anchor: todayISO(), attrib: "resp", people: undefined, kinds: new Set(), status: "open", tag: "", q: "",
-    period: "next30", from: "", to: "", acts: [], procs: new Map(), summary: null, loaded: false, token: 0, wired: false, pop: null, shown: 150,
+    period: "next30", from: "", to: "", acts: [], procs: new Map(), summary: null, sumOpen: null, sumActs: [], sumLoaded: false, sumShown: 50, selDay: null, loaded: false, token: 0, wired: false, pop: null, shown: 150,
   };
 
   async function ensurePeople() {
-    if (st.people.length) return;
-    const { data, error } = await sb.from("profiles").select("id,full_name").order("full_name");
+    if (st.peopleAll.length) return;
+    const { data, error } = await sb.from("profiles").select("id,full_name,left_at").order("full_name");
     if (error) throw error;
-    st.people = data || [];
+    setPeople(data);
   }
 
   // Abre uma atividade que não pertence a nenhum processo (avulsa).
@@ -1985,7 +2011,7 @@
     const [from, to] = agRange();
     const acts = await fetchAll(() => {
       let q = db.from("process_activities").select(AG_COLS);
-      if (ag.status === "open") q = q.in("status", ["a_fazer", "em_andamento"]);
+      if (ag.status === "open") q = q.or(OPEN_OR_DONE_TODAY());
       else if (ag.status === "done") q = q.eq("status", "concluida");
       else if (ag.status === "cancel") q = q.eq("status", "cancelada");
       if (to) q = q.lte("due_date", to);
@@ -2010,6 +2036,36 @@
     ]);
     ag.summary = { done, today, late };
   }
+
+  async function agLoadSumList() {
+    const kind = ag.sumOpen;
+    if (!kind) return;
+    const t = todayISO();
+    const acts = await fetchAll(() => {
+      let q = db.from("process_activities").select(AG_COLS);
+      if (kind === "done") q = q.eq("status", "concluida").gte("completed_at", midnightDate().toISOString());
+      else if (kind === "today") q = q.in("status", OPEN_ST).eq("due_date", t);
+      else q = q.in("status", OPEN_ST).lt("due_date", t);
+      return q.order("due_date").order("id");
+    });
+    const missing = [...new Set(acts.map((a) => a.process_id).filter((id) => id != null && !ag.procs.has(id)))];
+    if (missing.length) (await procTitles(missing)).forEach((p, id) => ag.procs.set(id, p));
+    if (ag.sumOpen === kind) { ag.sumActs = acts; ag.sumLoaded = true; }
+  }
+
+  async function agToggleSum(kind) {
+    ag.sumOpen = ag.sumOpen === kind ? null : kind;
+    ag.sumActs = [];
+    ag.sumLoaded = false;
+    ag.sumShown = 50;
+    agPaintSummary();
+    if (!ag.sumOpen) return;
+    const k = ag.sumOpen;
+    try { await agLoadSumList(); } catch (e) { if (ag.sumOpen === k) { ag.sumLoaded = true; ag.sumError = e.message || String(e); } }
+    if (ag.sumOpen === k) agPaintSummary();
+  }
+
+  function agFind(id) { return ag.acts.find((x) => x.id === id) || ag.sumActs.find((x) => x.id === id); }
 
   function agFiltered() {
     agPeopleSet();
@@ -2044,7 +2100,7 @@
     return av + more + lab;
   }
 
-  function agRow(a) {
+  function agRow(a, compact) {
     const p = ag.procs.get(a.process_id);
     const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || "Sem processo";
     const done = a.status === "concluida";
@@ -2054,10 +2110,10 @@
     const span = a.end_date && a.end_date > a.due_date ? `até ${shortDate(a.end_date)}` : "";
     const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
     const tags = (a.tags || []).slice(0, 3).map((x) => `<span class="ag-tag">${esc(x)}</span>`).join("");
-    return `<li class="ag-row ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}">
-      <button type="button" data-ag-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" ${canc ? "disabled" : ""} aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${canc ? "Cancelada" : done ? "Reabrir" : "Marcar como concluída"}"></button>
+    return `<li class="ag-row ${compact ? "is-compact" : ""} ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}">
+      <button type="button" data-ag-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" ${canc ? "disabled" : ""} aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${canc ? "Cancelada" : done ? "Concluída. Clique para reabrir" : "Marcar como concluída"}"></button>
       <div class="min-w-0">
-        <p class="text-sm font-medium text-brand-navy">${actBadge(a.kind)} <span class="${canc ? "line-through" : ""}">${esc(a.title)}</span>${canc ? ` <span class="ag-tag">Cancelada</span>` : ""}</p>
+        <p class="text-sm font-medium text-brand-navy">${actBadge(a.kind)} <span class="${canc || done ? "line-through" : ""}">${esc(a.title)}</span>${canc ? ` <span class="ag-tag">Cancelada</span>` : ""}${done ? ` <span class="ag-tag ag-tag-done">Concluída</span>` : ""}</p>
         <p class="text-xs text-brand-slate truncate">${esc(sub)} ${tags}</p>
       </div>
       <div class="ag-meta">
@@ -2079,8 +2135,11 @@
     const t = todayISO();
     const groups = [];
     const lateOn = ag.status === "open" && !opts?.single;
-    const late = lateOn ? acts.filter((a) => a.due_date < t) : [];
+    const pastAll = lateOn ? acts.filter((a) => a.due_date < t) : [];
+    const late = pastAll.filter(isOpenSt);
+    const doneOld = pastAll.filter((a) => !isOpenSt(a));
     if (late.length) groups.push({ head: `Atrasadas (${late.length})`, tone: "text-rose-700", items: late });
+    if (doneOld.length) groups.push({ head: `Concluídas hoje (${doneOld.length})`, tone: "text-emerald-700", items: doneOld });
     const rest = lateOn ? acts.filter((a) => a.due_date >= t) : acts;
     const byDay = new Map();
     rest.forEach((a) => { if (!byDay.has(a.due_date)) byDay.set(a.due_date, []); byDay.get(a.due_date).push(a); });
@@ -2110,7 +2169,7 @@
     const cols = Array.from({ length: 7 }, (_, i) => isoAdd(from, i)).map((d) => {
       const dt = new Date(d + "T00:00:00");
       const list = acts.filter((a) => onDay(a, d));
-      return `<div class="ag-col ${d === t ? "is-today" : ""}">
+      return `<div class="ag-col ${d === t ? "is-today" : ""} ${d === ag.selDay ? "is-sel" : ""}" data-ag-day="${d}">
         <div class="ag-colhead"><button type="button" data-ag-day="${d}" class="ag-dayno"><small>${WEEKDAYS[dt.getDay()]}</small>${dt.getDate()}</button><button type="button" data-ag-new-day="${d}" class="ag-plus" title="Nova atividade neste dia" aria-label="Nova atividade neste dia">+</button></div>
         <div class="ag-chips">${list.length ? list.map(agChip).join("") : `<span class="ag-empty">—</span>`}</div></div>`;
     }).join("");
@@ -2127,7 +2186,7 @@
       const list = acts.filter((a) => onDay(a, d));
       const shownList = list.slice(0, 3);
       const more = list.length - shownList.length;
-      cells += `<div class="ag-cell ${d.slice(0, 7) !== cur ? "is-out" : ""} ${d === t ? "is-today" : ""}">
+      cells += `<div class="ag-cell ${d.slice(0, 7) !== cur ? "is-out" : ""} ${d === t ? "is-today" : ""} ${d === ag.selDay ? "is-sel" : ""}" data-ag-day="${d}">
         <button type="button" data-ag-day="${d}" class="ag-num">${Number(d.slice(8))}</button>
         ${shownList.map(agChip).join("")}
         ${more > 0 ? `<button type="button" data-ag-day="${d}" class="ag-more">+${more} mais</button>` : ""}</div>`;
@@ -2199,20 +2258,60 @@
   function agSummaryHtml() {
     const s = ag.summary;
     const v = (n) => (s ? n : "—");
+    const box = (k, label, n, extra) => `<button type="button" data-ag-sum="${k}" class="stat-card ag-sumbox text-left ${extra || ""} ${ag.sumOpen === k ? "is-open" : ""}" aria-expanded="${ag.sumOpen === k}"><p class="stat-label">${label}</p><p class="stat-value">${v(n)}</p><p class="stat-sub">${ag.sumOpen === k ? "clique para fechar" : "clique para ver"}</p></button>`;
+    const titles = { done: "Concluídas hoje", today: "A concluir hoje", late: "Atrasadas" };
+    let panel = "";
+    if (ag.sumOpen) {
+      let inner;
+      if (!ag.sumLoaded) inner = `<p class="text-sm text-brand-slate py-3">Carregando…</p>`;
+      else if (ag.sumError) inner = `<p class="text-sm text-rose-700 py-3">Não foi possível carregar: ${esc(ag.sumError)}</p>`;
+      else if (!ag.sumActs.length) inner = `<p class="text-sm text-brand-slate py-3">Nada por aqui.</p>`;
+      else {
+        const shown = ag.sumActs.slice(0, ag.sumShown);
+        inner = `<ul>${shown.map(agRow).join("")}</ul>${ag.sumActs.length > shown.length ? `<div class="text-center pt-2"><button type="button" data-ag-summore="1" class="px-4 py-2 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Mostrar mais (${ag.sumActs.length - shown.length})</button></div>` : ""}`;
+      }
+      panel = `<div class="card mb-5"><div class="flex items-center justify-between mb-1"><h3 class="font-heading text-sm font-semibold text-brand-navy">${titles[ag.sumOpen]} no escritório${ag.sumLoaded && !ag.sumError ? ` (${ag.sumActs.length})` : ""}</h3><button type="button" data-ag-sum="${ag.sumOpen}" class="text-xs text-brand-slate underline">Fechar</button></div>${inner}</div>`;
+    }
     return `<p class="text-xs font-semibold uppercase tracking-wide text-brand-mist mb-2">Atividades do escritório</p>
-      <div class="grid grid-cols-3 gap-3 mb-5">
-        <div class="stat-card"><p class="stat-label">Concluídas hoje</p><p class="stat-value">${v(s?.done)}</p></div>
-        <div class="stat-card"><p class="stat-label">A concluir hoje</p><p class="stat-value">${v(s?.today)}</p></div>
-        <div class="stat-card ${s?.late ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${v(s?.late)}</p></div>
-      </div>`;
+      <div class="grid grid-cols-3 gap-3 ${ag.sumOpen ? "mb-3" : "mb-5"}">
+        ${box("done", "Concluídas hoje", s?.done)}
+        ${box("today", "A concluir hoje", s?.today)}
+        ${box("late", "Atrasadas", s?.late, s?.late ? "md-late" : "")}
+      </div>${panel}`;
+  }
+
+  // Painel ao lado: o que há no dia clicado, sem sair da semana ou do mês.
+  function agDayPanelHtml(acts) {
+    const d = ag.selDay;
+    if (!d) return `<aside class="card text-sm text-brand-slate">Clique num dia para ver o que há nele.</aside>`;
+    const list = acts.filter((a) => onDay(a, d));
+    const long = longDate(d);
+    return `<aside class="card">
+      <div class="flex items-start justify-between gap-2 mb-2">
+        <div><p class="text-xs uppercase tracking-wide text-brand-mist">${esc(d === todayISO() ? "Hoje" : WEEKDAYS[new Date(d + "T00:00:00").getDay()])}</p>
+        <h3 class="font-heading font-semibold text-brand-navy">${esc(long.charAt(0).toUpperCase() + long.slice(1))}</h3></div>
+        <button type="button" data-ag-new-day="${d}" class="btn-primary !px-3 !py-1.5 text-xs whitespace-nowrap">+ Nova</button>
+      </div>
+      ${list.length ? `<ul>${list.map((a) => agRow(a, true)).join("")}</ul>` : `<p class="text-sm text-brand-slate py-4 text-center">Nada neste dia.</p>`}
+    </aside>`;
+  }
+
+  // O dia selecionado precisa estar dentro do período mostrado; senão volta para hoje (ou o primeiro dia).
+  function agEnsureSel() {
+    const [from, to] = agRange();
+    if (ag.selDay && ag.selDay >= from && ag.selDay <= to) return;
+    const t = todayISO();
+    ag.selDay = t >= from && t <= to ? t : ag.view === "month" ? monthStart(ag.anchor) : from;
   }
 
   function agBodyHtml() {
     if (!ag.loaded) return `<p class="text-sm text-brand-slate">Carregando…</p>`;
     const acts = agFiltered();
     const count = `<p class="text-xs text-brand-slate mb-2">${acts.length} ${acts.length === 1 ? "atividade" : "atividades"}</p>`;
-    if (ag.view === "week") return count + agWeekHtml(acts);
-    if (ag.view === "month") return count + agMonthHtml(acts);
+    if (ag.view === "week" || ag.view === "month") {
+      agEnsureSel();
+      return count + `<div class="grid lg:grid-cols-[minmax(0,1fr)_19rem] gap-4 items-start"><div>${ag.view === "week" ? agWeekHtml(acts) : agMonthHtml(acts)}</div>${agDayPanelHtml(acts)}</div>`;
+    }
     return count + agListHtml(acts, { single: ag.view === "day" });
   }
 
@@ -2236,7 +2335,7 @@
     agPaintToolbar();
     agPaintBody();
     try {
-      await Promise.all([agLoad(), agLoadSummary().catch(() => { ag.summary = null; })]);
+      await Promise.all([agLoad(), agLoadSummary().catch(() => { ag.summary = null; }), ag.sumOpen ? agLoadSumList().catch((e) => { ag.sumError = e.message || String(e); ag.sumLoaded = true; }) : null]);
     } catch (e) {
       if (token === ag.token) { const b = $("ag-body"); if (b) b.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar a agenda: ${esc(e.message || e)}</p>`; }
       return;
@@ -2245,7 +2344,7 @@
   }
 
   async function agOpen(id) {
-    const a = ag.acts.find((x) => x.id === id);
+    const a = agFind(id);
     if (!a) return;
     try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir a atividade: " + (e.message || e)); }
     const p = ag.procs.get(a.process_id);
@@ -2264,7 +2363,7 @@
   }
 
   async function agToggle(id) {
-    const a = ag.acts.find((x) => x.id === id);
+    const a = agFind(id);
     if (!a || a.status === "cancelada") return;
     const done = a.status !== "concluida";
     const patch = done
@@ -2274,10 +2373,11 @@
       const { error } = await db.from("process_activities").update(patch).eq("id", id);
       if (error) throw error;
       if (done) await logCompletion(a, a.process_id);
-      Object.assign(a, patch);
-      if ((ag.status === "open" && done) || (ag.status === "done" && !done)) ag.acts = ag.acts.filter((x) => x.id !== id);
+      // Nada some ao clicar: a linha só muda de aspecto (riscada se concluída) e o clique pode ser desfeito.
+      [...ag.acts, ...ag.sumActs].filter((x) => x.id === id).forEach((x) => Object.assign(x, patch));
       agPaintBody();
       agLoadSummary().then(agPaintSummary).catch(() => {});
+      if (ag.sumOpen) agPaintSummary();
     } catch (e) {
       alert("Não foi possível atualizar a atividade: " + (e.message || e));
     }
@@ -2300,14 +2400,24 @@
       if (vw) { ag.view = vw.dataset.agView; ag.pop = null; return void agReload(); }
       const nv = t.closest("[data-ag-nav]");
       if (nv) { agShift(Number(nv.dataset.agNav)); return void agReload(); }
-      const dy = t.closest("[data-ag-day]");
-      if (dy) { ag.view = "day"; ag.anchor = dy.dataset.agDay; return void agReload(); }
+      const sm = t.closest("[data-ag-sum]");
+      if (sm) return void agToggleSum(sm.dataset.agSum);
+      if (t.closest("[data-ag-summore]")) { ag.sumShown += 50; return agPaintSummary(); }
       const nd = t.closest("[data-ag-new-day]");
       if (nd) return void agNew("tarefa", nd.dataset.agNewDay);
       const done = t.closest("[data-ag-done]");
       if (done) return void agToggle(Number(done.dataset.agDone));
       const op = t.closest("[data-ag-open]");
       if (op) return void agOpen(Number(op.dataset.agOpen));
+      const dy = t.closest("[data-ag-day]");
+      if (dy) {
+        // Dois cliques seguidos no mesmo dia abrem a visão "Por dia".
+        const now = Date.now();
+        if (ag.lastDay && ag.lastDay.d === dy.dataset.agDay && now - ag.lastDay.t < 450) { ag.lastDay = null; ag.view = "day"; ag.anchor = dy.dataset.agDay; return void agReload(); }
+        ag.lastDay = { d: dy.dataset.agDay, t: now };
+        ag.selDay = dy.dataset.agDay;
+        return agPaintBody();
+      }
       const pp = t.closest("[data-ag-pop]");
       if (pp) { ag.pop = ag.pop === pp.dataset.agPop ? null : pp.dataset.agPop; return agPaintToolbar(); }
       const pe = t.closest("[data-ag-people]");
