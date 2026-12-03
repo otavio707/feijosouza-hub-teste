@@ -779,7 +779,7 @@
     const pid = ctx && "processId" in ctx ? ctx.processId : st.openId;
     const extra = { after: ctx?.after || null, procTitle: ctx?.procTitle || "", backTo: ctx?.backTo || null };
     if (id == null) {
-      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "", kanban_column_id: ctx?.kbColumn || null }, error: null };
+      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "", kanban_column_id: ctx?.kbColumn || kbDefaultCol() }, error: null };
     } else {
       const a = ctx?.act || st.detail?.activities.find((x) => x.id === id);
       if (!a) return;
@@ -2613,6 +2613,12 @@
       try { saved = localStorage.getItem("hub-kanban-board"); } catch (e) { /* sem armazenamento: segue */ }
       kb.board = (kb.boards.find((x) => x.slug === saved) || kb.boards[0] || {}).id || null;
     }
+  }
+
+  // Atividade nova entra, por padrão, na coluna "A Fazer" do quadro Geral (dá para trocar ou tirar no formulário).
+  function kbDefaultCol() {
+    const b = kb.boards.find((x) => x.slug === "geral");
+    return (b && kb.cols.find((c) => c.board_id === b.id && c.name === "A Fazer"))?.id || null;
   }
 
   const kbBoardCols = () => kb.cols.filter((c) => c.board_id === kb.board).sort((a, b) => a.position - b.position);
