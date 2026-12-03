@@ -20,9 +20,96 @@
     arquivado: "Arquivado",
     encerrado: "Encerrado",
   };
-  const PARTY_ROLES = ["Autor", "Réu", "Requerente", "Requerido", "Exequente", "Executado", "Apelante", "Apelado", "Terceiro interessado", "Outro"];
+  const KINDS = { processo: "Processo", caso: "Caso" };
+  const PARTY_ROLES = [
+    "Autor", "Réu", "Interessado", "Parte", "Advogado do autor", "Advogado do réu", "Advogado",
+    "Impetrante", "Impetrado", "Exequente", "Executado", "Recorrente", "Recorrido", "Agravante", "Agravado",
+    "Embargante", "Embargado", "Suscitante", "Suscitado", "Inventariante", "Inventariado",
+    "Representante", "Representado", "Curador", "Fiscal", "Gestor", "Autoridade", "Envolvido",
+  ];
+  // Lados do processo, usados para montar o título "Autor X Réu".
+  const POLO_ATIVO = ["Autor", "Impetrante", "Exequente"];
+  const POLO_PASSIVO = ["Réu", "Impetrado", "Executado"];
   const INPUT = "border border-slate-200 rounded-lg px-3 py-2 text-sm bg-white w-full";
   const PAGE_SIZE = 50;
+
+  // --------------------------------------------------------------------------
+  // Padronização de nomes: só a inicial maiúscula, preposições em minúsculas,
+  // siglas sem vogal mantidas. Se já existir um nome igual (ignorando acento e
+  // caixa), usa a grafia que já está cadastrada.
+  // --------------------------------------------------------------------------
+  const PARTICLES = new Set(["de", "da", "do", "das", "dos", "e", "em", "na", "no", "nas", "nos", "para", "por", "ao", "com", "di", "du", "del", "van", "von"]);
+  const ACTION_PARTICLES = new Set(["a", "o", "as", "os", "ou", "à", "sobre"]);
+  const KEEP_UPPER = new Set(["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MG", "PA", "PB", "PE", "PI", "RO", "RR", "SE", "TO", "ADM", "APF", "PIX", "SPE", "CEF", "DNIT", "FNDE", "FIPE", "CREA", "DER", "IGT", "DETRAN", "SA", "S/A", "ME", "EPP", "MEI", "CNPJ", "CPF", "INSS", "FGTS", "ISS", "ICMS", "IPTU", "IPVA", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "ACC", "SPA", "CNJ", "OAB", "UFPR", "MPGO", "TJPR", "SP", "RJ", "RN", "MS", "PR", "SC", "RS"]);
+  const SPECIAL_WORDS = { LTDA: "Ltda", EIRELI: "Eireli" };
+  const ACCENT_FIX = { acao: "ação", civel: "cível", seguranca: "segurança", execucao: "execução", titulo: "título", publica: "pública", vicio: "vício" };
+  const LETTER = /[A-Za-zÀ-ÿ]/;
+  const VOWEL = /[AEIOUÁÀÂÃÉÈÊÍÓÔÕÚ]/;
+  const cap1 = (p) => p.charAt(0).toUpperCase() + p.slice(1).toLowerCase();
+
+  function fixPiece(p, mode, first, isAction) {
+    if (!/[A-Za-zÀ-ÿº°]/.test(p) || /\d/.test(p)) return p;
+    const lower = p.toLowerCase();
+    if (lower === "nº" || lower === "n°") return "nº";
+    const isUp = p === p.toUpperCase();
+    const isLow = p === p.toLowerCase();
+    const alpha = /^[A-Za-zÀ-ÿ]+$/.test(p);
+    if (PARTICLES.has(lower) && !first) return lower;
+    if (isAction && ACTION_PARTICLES.has(lower) && !first) return lower;
+    if (isUp && KEEP_UPPER.has(p)) return p;
+    if (isUp && SPECIAL_WORDS[p]) return SPECIAL_WORDS[p];
+    if (isLow || (isUp && mode === "caps")) {
+      if (isUp && p.length >= 2 && !VOWEL.test(p) && alpha) return p;
+      if (isUp && p.length === 1) return p;
+      return cap1(p);
+    }
+    if (isUp && mode === "mixed") {
+      if (p.length === 1) return p;
+      if (p.length >= 4 && VOWEL.test(p) && alpha) return cap1(p);
+      return p;
+    }
+    return p;
+  }
+
+  function stdText(raw, isAction) {
+    let s = String(raw == null ? "" : raw).replace(/\s+/g, " ").trim().replace(/[\s\-–]+$/, "");
+    if (!s) return s;
+    const toks = s.split(" ");
+    if (!isAction && toks.length === 1 && s === s.toUpperCase() && /^[A-Za-zÀ-ÿ]{1,6}$/.test(s)) return s;
+    const letters = [...s].filter((c) => LETTER.test(c));
+    const upShare = letters.length ? letters.filter((c) => c === c.toUpperCase() && c !== c.toLowerCase()).length / letters.length : 0;
+    const mode = !letters.length ? "mixed" : upShare >= 0.7 ? "caps" : upShare === 0 ? "low" : "mixed";
+    let out = toks.map((t, i) => {
+      let seenAlpha = false;
+      return t
+        .split(/([\-/.(),:;«»]+)/)
+        .filter((x) => x !== "")
+        .map((pc) => {
+          if (/^[\-/.(),:;«»]+$/.test(pc)) return pc;
+          const r = fixPiece(pc, mode, i === 0 && !seenAlpha, isAction);
+          seenAlpha = true;
+          return r;
+        })
+        .join("");
+    }).join(" ");
+    if (isAction) {
+      out = out.replace(/C\/C/g, "c/c").replace(/[A-Za-zÀ-ÿ]+/g, (w) => {
+        const fix = ACCENT_FIX[w.toLowerCase()];
+        return fix ? (w[0] === w[0].toUpperCase() ? fix.charAt(0).toUpperCase() + fix.slice(1) : fix) : w;
+      });
+    }
+    return out;
+  }
+
+  const nameKey = (s) => norm(s).replace(/[^a-z0-9]+/g, " ").trim();
+  // Devolve a grafia já cadastrada (se houver) ou o nome padronizado.
+  function canonName(raw, known, isAction) {
+    const text = String(raw == null ? "" : raw).trim();
+    if (!text) return "";
+    const k = nameKey(text);
+    const hit = known.find((n) => nameKey(n) === k);
+    return hit || stdText(text, isAction);
+  }
 
   const st = {
     wired: false,
@@ -30,9 +117,13 @@
     list: [],
     parties: [],
     people: [],
+    folders: [],
+    actions: [],
     loaded: false,
     q: "",
     fStatus: "ativo",
+    fKind: "",
+    fFolder: "",
     fResp: "",
     page: 0,
     view: "list", // "list" | "detail"
@@ -48,6 +139,7 @@
   const isAdmin = () => !!currentProfile?.is_admin;
   const norm = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
   const personName = (id) => st.people.find((p) => p.id === id)?.full_name || "";
+  const folderName = (r) => st.folders.find((f) => f.id === r.folder_id)?.name || r.folder || "";
   const initials = (name) => String(name || "").split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join("");
   const money = (v) => (v == null || v === "" ? "—" : Number(v).toLocaleString("pt-BR", { style: "currency", currency: "BRL" }));
 
@@ -80,10 +172,10 @@
   // --------------------------------------------------------------------------
 
   async function loadList() {
-    const [list, parties, people] = await Promise.all([
+    const [list, parties, people, folders, actions] = await Promise.all([
       fetchAll(() =>
         db.from("processes")
-          .select("id,cnj_number,title,client_name,folder,action_type,court,instance,status,responsible_id,last_movement_on")
+          .select("id,cnj_number,title,client_name,folder,folder_id,kind,action_type,court,instance,status,responsible_id,last_movement_on")
           .order("id")
       ),
       fetchAll(() => db.from("process_parties").select("id,process_id,name,is_client").order("id")),
@@ -91,10 +183,14 @@
         if (error) throw error;
         return data || [];
       }),
+      fetchAll(() => db.from("folders").select("id,name").order("id")),
+      fetchAll(() => db.from("action_types").select("id,name").order("id")),
     ]);
     st.list = list;
     st.parties = parties;
     st.people = people;
+    st.folders = folders.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    st.actions = actions.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.loaded = true;
   }
 
@@ -124,13 +220,17 @@
     return st.list
       .filter((r) => {
         if (st.fStatus === "ativo" ? r.status !== "ativo" : st.fStatus && st.fStatus !== "todos" && r.status !== st.fStatus) return false;
+        if (st.fKind && r.kind !== st.fKind) return false;
+        if (st.fFolder === "__none") {
+          if (r.folder_id) return false;
+        } else if (st.fFolder && String(r.folder_id) !== st.fFolder) return false;
         if (st.fResp === "__mine") {
           if (r.responsible_id !== currentUser?.id) return false;
         } else if (st.fResp === "__none") {
           if (r.responsible_id) return false;
         } else if (st.fResp && r.responsible_id !== st.fResp) return false;
         if (!q) return true;
-        const hay = norm([r.title, r.cnj_number, r.client_name, r.folder, r.action_type, r.court, ...(partyByProc.get(r.id) || []).map((x) => x.name)].join(" | "));
+        const hay = norm([r.title, r.cnj_number, r.client_name, folderName(r), r.action_type, r.court, ...(partyByProc.get(r.id) || []).map((x) => x.name)].join(" | "));
         return q.split(/\s+/).every((w) => hay.includes(w));
       })
       .sort((a, b) => String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
@@ -147,14 +247,19 @@
       `<option value="__none" ${st.fResp === "__none" ? "selected" : ""}>Sem responsável</option>`;
     const statusOpts = [["ativo", "Ativos"], ["todos", "Todos"], ["suspenso", "Suspensos"], ["arquivado", "Arquivados"], ["encerrado", "Encerrados"]]
       .map(([k, l]) => `<option value="${k}" ${st.fStatus === k ? "selected" : ""}>${l}</option>`).join("");
+    const kindOpts = [["", "Processos e casos"], ["processo", "Só processos"], ["caso", "Só casos"]]
+      .map(([k, l]) => `<option value="${k}" ${st.fKind === k ? "selected" : ""}>${l}</option>`).join("");
+    const folderOpts =
+      `<option value="">Todas as pastas</option><option value="__none" ${st.fFolder === "__none" ? "selected" : ""}>Sem pasta</option>` +
+      st.folders.map((f) => `<option value="${esc(f.id)}" ${st.fFolder === String(f.id) ? "selected" : ""}>${esc(f.name)}</option>`).join("");
     const body = slice.length
       ? slice.map((r) => `
           <tr class="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" data-proc-open="${r.id}">
             <td class="px-3 py-2 align-top">
               <p class="text-sm font-medium text-brand-navy">${esc(r.title)}</p>
-              <p class="text-xs text-brand-slate">${esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
+              <p class="text-xs text-brand-slate">${r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + esc(r.cnj_number) : "") : esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
             </td>
-            <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${r.folder ? `<p class="text-xs text-brand-slate">${esc(r.folder)}</p>` : ""}</td>
+            <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${folderName(r) ? `<p class="text-xs text-brand-slate">${esc(folderName(r))}</p>` : ""}</td>
             <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap" title="${esc(personName(r.responsible_id))}">${esc(initials(personName(r.responsible_id)) || "—")}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap">${r.last_movement_on ? esc(formatDateBR(r.last_movement_on)) : "—"}</td>
@@ -163,9 +268,11 @@
     return `
       <div class="flex flex-wrap items-center gap-2 mb-3">
         <input id="proc-q" type="search" value="${esc(st.q)}" placeholder="Buscar por nome, número, cliente ou parte" class="${INPUT} sm:max-w-sm" />
+        <select id="proc-fkind" class="${INPUT} sm:w-auto">${kindOpts}</select>
+        <select id="proc-ffolder" class="${INPUT} sm:w-auto sm:max-w-[14rem]">${folderOpts}</select>
         <select id="proc-fstatus" class="${INPUT} sm:w-auto">${statusOpts}</select>
         <select id="proc-fresp" class="${INPUT} sm:w-auto">${respOpts}</select>
-        <button type="button" data-proc="new" class="btn-primary sm:ml-auto">Novo processo</button>
+        <button type="button" data-proc="new" class="btn-primary sm:ml-auto">Novo processo ou caso</button>
       </div>
       <div class="card !p-0 overflow-x-auto">
         <table class="w-full min-w-[720px]">
@@ -176,7 +283,7 @@
         </table>
       </div>
       <div class="flex items-center justify-between mt-3 text-sm text-brand-slate">
-        <span>${rows.length} ${rows.length === 1 ? "processo" : "processos"}</span>
+        <span>${rows.length} ${rows.length === 1 ? "registro" : "registros"}</span>
         ${pages > 1 ? `<span class="flex items-center gap-3">
           <button type="button" data-proc="prev" class="underline ${st.page === 0 ? "opacity-40 pointer-events-none" : ""}">Anterior</button>
           <span>Página ${st.page + 1} de ${pages}</span>
@@ -201,7 +308,7 @@
       <div class="flex flex-wrap items-start gap-3 mb-4">
         <div class="min-w-0">
           <h2 class="font-heading text-lg font-semibold text-brand-navy">${esc(p.title)}</h2>
-          <p class="text-sm text-brand-slate">${esc(p.cnj_number || "Sem número")} · ${esc(STATUS[p.status] || p.status)}${p.instance ? ` · ${esc(p.instance)}` : ""}</p>
+          <p class="text-sm text-brand-slate">${esc(KINDS[p.kind] || "Processo")}${p.kind === "caso" ? (p.cnj_number ? ` · ${esc(p.cnj_number)}` : "") : ` · ${esc(p.cnj_number || "Sem número")}`} · ${esc(STATUS[p.status] || p.status)}${p.instance ? ` · ${esc(p.instance)}` : ""}</p>
         </div>
         <div class="flex gap-2 sm:ml-auto">
           <button type="button" data-proc="edit" class="btn-primary">Editar</button>
@@ -219,10 +326,10 @@
       body = `
         <div class="grid lg:grid-cols-2 gap-4">
           <div class="card">
-            <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">Dados do processo</h3>
+            <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${p.kind === "caso" ? "Dados do caso" : "Dados do processo"}</h3>
             <dl class="grid sm:grid-cols-2 gap-3">
               ${dl("Cliente", esc(p.client_name))}
-              ${dl("Pasta", esc(p.folder))}
+              ${dl("Pasta", esc(folderName(p)))}
               ${dl("Ação", esc(p.action_type))}
               ${dl("Foro / juízo", esc(p.court))}
               ${dl("Responsável", esc(personName(p.responsible_id)))}
@@ -269,10 +376,10 @@
 
   function openForm(id) {
     if (id == null) {
-      st.modal = { id: null, draft: { status: "ativo", responsible_id: currentUser?.id || null }, parties: [{ name: "", role: "", is_client: false }], error: null };
+      st.modal = { id: null, draft: { status: "ativo", kind: "processo", responsible_id: currentUser?.id || null }, parties: [{ name: "", role: "", is_client: false }], error: null };
     } else {
       const p = st.detail.process;
-      st.modal = { id, draft: { ...p }, parties: st.detail.parties.map((x) => ({ name: x.name, role: x.role || "", is_client: !!x.is_client })), error: null };
+      st.modal = { id, draft: { ...p, folder: folderName(p) }, parties: st.detail.parties.map((x) => ({ name: x.name, role: x.role || "", is_client: !!x.is_client })), error: null };
     }
     renderModal();
   }
@@ -297,14 +404,18 @@
     return `
       <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="modal-backdrop">
         <div class="card w-full max-w-3xl mt-6" role="dialog" aria-modal="true">
-          <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.id == null ? "Novo processo" : "Editar processo"}</h3>
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.id == null ? "Novo processo ou caso" : "Editar " + (d.kind === "caso" ? "caso" : "processo")}</h3>
+          <datalist id="dl-clients">${[...new Set(st.list.map((r) => r.client_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR")).map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist>
+          <datalist id="dl-folders">${st.folders.map((f) => `<option value="${esc(f.name)}"></option>`).join("")}</datalist>
+          <datalist id="dl-actions">${st.actions.map((a) => `<option value="${esc(a.name)}"></option>`).join("")}</datalist>
           <div class="grid sm:grid-cols-2 gap-3">
-            ${fld("Título (nomes das partes)", t("pf-title", d.title, 300), "sm:col-span-2")}
+            ${fld("Tipo (processo = disputa entre partes; caso = pasta individual, em geral consultivo)", `<select id="pf-kind" class="${INPUT} mt-1">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${d.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>`, "sm:col-span-2")}
+            ${fld(`Título (padrão: Autor X Réu) <button type="button" data-proc="gen-title" class="ml-2 underline">Gerar a partir das partes</button>`, t("pf-title", d.title, 300), "sm:col-span-2")}
             ${fld("Número do processo (CNJ)", t("pf-cnj", d.cnj_number, 40, "0000000-00.0000.0.00.0000"))}
             ${fld("Situação", `<select id="pf-status" class="${INPUT} mt-1">${Object.entries(STATUS).map(([k, l]) => `<option value="${k}" ${d.status === k ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
-            ${fld("Cliente", t("pf-client", d.client_name, 200))}
-            ${fld("Pasta", t("pf-folder", d.folder, 200))}
-            ${fld("Ação", t("pf-action", d.action_type, 200))}
+            ${fld("Cliente (escolha da lista ou digite um novo)", `<input id="pf-client" type="text" list="dl-clients" maxlength="200" value="${esc(d.client_name || "")}" class="${INPUT} mt-1" />`)}
+            ${fld("Pasta (reúne processos e casos do mesmo cliente)", `<input id="pf-folder" type="text" list="dl-folders" maxlength="200" value="${esc(d.folder || "")}" class="${INPUT} mt-1" />`)}
+            ${fld("Ação (escolha da lista ou digite uma nova)", `<input id="pf-action" type="text" list="dl-actions" maxlength="200" value="${esc(d.action_type || "")}" class="${INPUT} mt-1" />`)}
             ${fld("Foro / juízo", t("pf-court", d.court, 300))}
             ${fld("Instância (ex.: 1º grau)", t("pf-instance", d.instance, 40))}
             ${respField}
@@ -345,22 +456,24 @@
       if (!Number.isFinite(n) || n < 0) return { error: "Valor da causa inválido." };
       cause = n;
     }
-    const title = v("pf-title");
-    if (!title) return { error: "Informe o título do processo." };
+    const known = knownNames();
     const parties = [...document.querySelectorAll("#pf-parties [data-party]")]
       .map((row) => ({
-        name: row.querySelector('[data-pf="name"]').value.trim(),
+        name: canonName(row.querySelector('[data-pf="name"]').value, known),
         role: row.querySelector('[data-pf="role"]').value || null,
         is_client: row.querySelector('[data-pf="is_client"]').checked,
       }))
       .filter((x) => x.name);
+    let title = v("pf-title");
+    if (!title) title = buildTitle(parties);
+    if (!title) return { error: "Informe o título (ou preencha Autor e Réu nas partes para gerar automaticamente)." };
+    title = stdTitle(title, known.concat(parties.map((x) => x.name)));
     const row = {
       title,
+      kind: v("pf-kind") || "processo",
       cnj_number: nul(v("pf-cnj")),
       status: v("pf-status") || "ativo",
-      client_name: nul(v("pf-client")),
-      folder: nul(v("pf-folder")),
-      action_type: nul(v("pf-action")),
+      client_name: nul(canonName(v("pf-client"), known)),
       court: nul(v("pf-court")),
       instance: nul(v("pf-instance")),
       cause_value: cause,
@@ -370,7 +483,55 @@
     };
     const resp = $("pf-resp");
     if (resp && !resp.disabled) row.responsible_id = resp.value || null;
-    return { row, parties };
+    return { row, parties, folderText: v("pf-folder"), actionText: v("pf-action") };
+  }
+
+  // Nomes já cadastrados (clientes e partes), para reaproveitar a mesma grafia.
+  function knownNames() {
+    return [...new Set([...st.list.map((r) => r.client_name), ...st.parties.map((x) => x.name)].filter(Boolean))];
+  }
+
+  // Título no padrão "Autor X Réu", com a grafia dos nomes já cadastrados.
+  function stdTitle(title, known) {
+    const sides = String(title).trim().split(/\s+[xX]\s+/);
+    return sides.map((s) => canonName(s, known)).join(" X ");
+  }
+
+  function buildTitle(parties) {
+    const names = (roles) => parties.filter((x) => roles.includes(x.role)).map((x) => x.name);
+    const a = names(POLO_ATIVO);
+    const r = names(POLO_PASSIVO);
+    if (!a.length || !r.length) return "";
+    const side = (list) => (list.length > 2 ? `${list[0]} e outros` : list.join(" e "));
+    return `${side(a)} X ${side(r)}`;
+  }
+
+  // Acha a pasta pelo nome (ignorando acento e caixa) ou cria uma nova.
+  async function resolveFolder(text) {
+    if (!text) return { folder_id: null, folder: null };
+    const k = nameKey(text);
+    let f = st.folders.find((x) => nameKey(x.name) === k);
+    if (!f) {
+      const { data, error } = await db.from("folders").insert({ name: stdText(text) }).select("id,name").single();
+      if (error) throw error;
+      f = data;
+      st.folders.push(f);
+    }
+    return { folder_id: f.id, folder: f.name };
+  }
+
+  // Acha a ação na lista padrão ou acrescenta uma nova (já padronizada).
+  async function resolveAction(text) {
+    if (!text) return null;
+    const k = nameKey(text);
+    let a = st.actions.find((x) => nameKey(x.name) === k);
+    if (!a) {
+      const { data, error } = await db.from("action_types").insert({ name: stdText(text, true) }).select("id,name").single();
+      if (error) throw error;
+      a = data;
+      st.actions.push(a);
+    }
+    return a.name;
   }
 
   async function saveForm() {
@@ -381,6 +542,8 @@
     if (btn) btn.disabled = true;
     try {
       let id = m.id;
+      Object.assign(r.row, await resolveFolder(r.folderText));
+      r.row.action_type = await resolveAction(r.actionText);
       if (id == null) {
         const { data, error } = await db.from("processes").insert(r.row).select("id").single();
         if (error) throw error;
@@ -520,6 +683,8 @@
     });
     root.addEventListener("change", (e) => {
       if (e.target.id === "proc-fstatus") { st.fStatus = e.target.value; st.page = 0; render(); }
+      if (e.target.id === "proc-fkind") { st.fKind = e.target.value; st.page = 0; render(); }
+      if (e.target.id === "proc-ffolder") { st.fFolder = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-fresp") { st.fResp = e.target.value; st.page = 0; render(); }
     });
     root.addEventListener("click", (e) => {
@@ -546,6 +711,14 @@
         case "save": return void saveForm();
         case "delete": return void deleteProcess();
         case "add-party": syncParties(); st.modal.parties.push({ name: "", role: "", is_client: false }); return renderModal();
+        case "gen-title": {
+          syncParties();
+          const t = buildTitle(st.modal.parties.filter((x) => x.name.trim()).map((x) => ({ ...x, name: canonName(x.name, knownNames()) })));
+          if (!t) return setModalError("Para gerar o título, informe nas partes ao menos um Autor e um Réu.");
+          setModalError("");
+          st.modal.draft.title = t;
+          return renderModal();
+        }
         case "add-history": return void addHistory();
         case "back-list": st.view = "list"; st.detail = null; return render();
         case "prev": st.page = Math.max(0, st.page - 1); return render();
@@ -565,7 +738,7 @@
     st.modal.parties = r;
     const d = st.modal.draft;
     const g = (id) => $(id)?.value;
-    d.title = g("pf-title"); d.cnj_number = g("pf-cnj"); d.status = g("pf-status"); d.client_name = g("pf-client");
+    d.title = g("pf-title"); d.kind = g("pf-kind"); d.cnj_number = g("pf-cnj"); d.status = g("pf-status"); d.client_name = g("pf-client");
     d.folder = g("pf-folder"); d.action_type = g("pf-action"); d.court = g("pf-court"); d.instance = g("pf-instance");
     d.distributed_on = g("pf-dist"); d.last_movement_on = g("pf-lastmov"); d.notes = g("pf-notes");
     const resp = $("pf-resp");
