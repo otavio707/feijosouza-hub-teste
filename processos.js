@@ -40,7 +40,7 @@
   // --------------------------------------------------------------------------
   const PARTICLES = new Set(["de", "da", "do", "das", "dos", "e", "em", "na", "no", "nas", "nos", "para", "por", "ao", "com", "di", "du", "del", "van", "von"]);
   const ACTION_PARTICLES = new Set(["a", "o", "as", "os", "ou", "à", "sobre"]);
-  const KEEP_UPPER = new Set(["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MG", "PA", "PB", "PE", "PI", "RO", "RR", "SE", "TO", "ADM", "APF", "PIX", "SPE", "CEF", "DNIT", "FNDE", "FIPE", "CREA", "DER", "IGT", "DETRAN", "SA", "S/A", "ME", "EPP", "MEI", "CNPJ", "CPF", "INSS", "FGTS", "ISS", "ICMS", "IPTU", "IPVA", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "ACC", "SPA", "CNJ", "OAB", "UFPR", "MPGO", "TJPR", "SP", "RJ", "RN", "MS", "PR", "SC", "RS"]);
+  const KEEP_UPPER = new Set(["AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MG", "PA", "PB", "PE", "PI", "RO", "RR", "SE", "TO", "ADM", "APF", "PIX", "SPE", "CEF", "DNIT", "FNDE", "FIPE", "CREA", "DER", "IGT", "DETRAN", "SA", "S/A", "ME", "EPP", "MEI", "CNPJ", "CPF", "INSS", "FGTS", "ISS", "ICMS", "IPTU", "IPVA", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "ACC", "SPA", "CNJ", "OAB", "UFPR", "MPGO", "TJPR", "SP", "RJ", "RN", "MS", "PR", "SC", "RS", "AF", "AMM", "BAZK", "DLOG", "EA", "EB", "EFX", "IP", "ITX", "PIXS", "ZAMP", "ZBET"]);
   const SPECIAL_WORDS = { LTDA: "Ltda", EIRELI: "Eireli" };
   const ACCENT_FIX = { acao: "ação", civel: "cível", seguranca: "segurança", execucao: "execução", titulo: "título", publica: "pública", vicio: "vício" };
   const LETTER = /[A-Za-zÀ-ÿ]/;
@@ -119,6 +119,7 @@
     people: [],
     folders: [],
     actions: [],
+    subjects: [],
     loaded: false,
     q: "",
     fStatus: "ativo",
@@ -126,7 +127,9 @@
     fFolder: "",
     fResp: "",
     page: 0,
-    view: "list", // "list" | "detail"
+    view: "list", // "list" | "folder" | "detail"
+    folderId: null,
+    back: [], // pilha de telas anteriores: { view, folderId, page, scroll }
     openId: null,
     detail: null, // { process, parties, history }
     tab: "resumo",
@@ -172,10 +175,10 @@
   // --------------------------------------------------------------------------
 
   async function loadList() {
-    const [list, parties, people, folders, actions] = await Promise.all([
+    const [list, parties, people, folders, actions, subjects] = await Promise.all([
       fetchAll(() =>
         db.from("processes")
-          .select("id,cnj_number,title,client_name,folder,folder_id,kind,action_type,court,instance,status,responsible_id,last_movement_on")
+          .select("id,cnj_number,title,client_name,folder,folder_id,kind,action_type,subject,court,instance,status,responsible_id,last_movement_on")
           .order("id")
       ),
       fetchAll(() => db.from("process_parties").select("id,process_id,name,is_client").order("id")),
@@ -185,12 +188,14 @@
       }),
       fetchAll(() => db.from("folders").select("id,name").order("id")),
       fetchAll(() => db.from("action_types").select("id,name").order("id")),
+      fetchAll(() => db.from("subject_types").select("id,name").order("id")),
     ]);
     st.list = list;
     st.parties = parties;
     st.people = people;
     st.folders = folders.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.actions = actions.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    st.subjects = subjects.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.loaded = true;
   }
 
@@ -230,7 +235,7 @@
           if (r.responsible_id) return false;
         } else if (st.fResp && r.responsible_id !== st.fResp) return false;
         if (!q) return true;
-        const hay = norm([r.title, r.cnj_number, r.client_name, folderName(r), r.action_type, r.court, ...(partyByProc.get(r.id) || []).map((x) => x.name)].join(" | "));
+        const hay = norm([r.title, r.cnj_number, r.client_name, folderName(r), r.action_type, r.subject, r.court, ...(partyByProc.get(r.id) || []).map((x) => x.name)].join(" | "));
         return q.split(/\s+/).every((w) => hay.includes(w));
       })
       .sort((a, b) => String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
@@ -259,8 +264,8 @@
               <p class="text-sm font-medium text-brand-navy">${esc(r.title)}</p>
               <p class="text-xs text-brand-slate">${r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + esc(r.cnj_number) : "") : esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
             </td>
-            <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${folderName(r) ? `<p class="text-xs text-brand-slate">${esc(folderName(r))}</p>` : ""}</td>
-            <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
+            <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${folderLink(r)}</td>
+            <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.subject ? `<p class="text-xs text-brand-slate">${esc(r.subject)}</p>` : ""}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap" title="${esc(personName(r.responsible_id))}">${esc(initials(personName(r.responsible_id)) || "—")}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap">${r.last_movement_on ? esc(formatDateBR(r.last_movement_on)) : "—"}</td>
           </tr>`).join("")
@@ -277,7 +282,7 @@
       <div class="card !p-0 overflow-x-auto">
         <table class="w-full min-w-[720px]">
           <thead><tr class="text-left text-xs font-medium text-brand-slate">
-            <th class="px-3 py-2">Processo</th><th class="px-3 py-2">Cliente e pasta</th><th class="px-3 py-2">Ação e foro</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
+            <th class="px-3 py-2">Processo</th><th class="px-3 py-2">Cliente e pasta</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
           </tr></thead>
           <tbody>${body}</tbody>
         </table>
@@ -288,6 +293,60 @@
           <button type="button" data-proc="prev" class="underline ${st.page === 0 ? "opacity-40 pointer-events-none" : ""}">Anterior</button>
           <span>Página ${st.page + 1} de ${pages}</span>
           <button type="button" data-proc="next" class="underline ${st.page >= pages - 1 ? "opacity-40 pointer-events-none" : ""}">Próxima</button></span>` : ""}
+      </div>`;
+  }
+
+  // Nome da pasta como link: abre a página da pasta (sem abrir o processo).
+  function folderLink(r) {
+    const n = folderName(r);
+    if (!n) return "";
+    return r.folder_id
+      ? `<p class="text-xs"><button type="button" data-proc-folder="${esc(r.folder_id)}" class="underline text-brand-slate hover:text-brand-navy">Pasta: ${esc(n)}</button></p>`
+      : `<p class="text-xs text-brand-slate">${esc(n)}</p>`;
+  }
+
+  // --------------------------------------------------------------------------
+  // Página da pasta: tudo o que está dentro dela
+  // --------------------------------------------------------------------------
+
+  function folderHtml() {
+    const f = st.folders.find((x) => String(x.id) === st.folderId);
+    if (!f) return `<p class="text-sm text-brand-slate">Pasta não encontrada.</p>`;
+    const rows = st.list
+      .filter((r) => String(r.folder_id) === String(f.id))
+      .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "processo" ? -1 : 1) || String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
+    const clients = [...new Set(rows.map((r) => r.client_name).filter(Boolean))];
+    const nProc = rows.filter((r) => r.kind !== "caso").length;
+    const nCaso = rows.length - nProc;
+    const body = rows.map((r) => `
+      <tr class="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" data-proc-open="${r.id}">
+        <td class="px-3 py-2 align-top">
+          <p class="text-sm font-medium text-brand-navy">${esc(r.title)}</p>
+          <p class="text-xs text-brand-slate">${r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + esc(r.cnj_number) : "") : esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
+        </td>
+        <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.subject ? `<p class="text-xs text-brand-slate">${esc(r.subject)}</p>` : ""}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
+        <td class="px-3 py-2 align-top text-sm whitespace-nowrap" title="${esc(personName(r.responsible_id))}">${esc(initials(personName(r.responsible_id)) || "—")}</td>
+        <td class="px-3 py-2 align-top text-sm whitespace-nowrap">${r.last_movement_on ? esc(formatDateBR(r.last_movement_on)) : "—"}</td>
+      </tr>`).join("");
+    return `
+      <div class="flex flex-wrap items-start gap-3 mb-4">
+        <div class="min-w-0">
+          <p class="text-xs text-brand-slate">Pasta</p>
+          <h2 class="font-heading text-lg font-semibold text-brand-navy">${esc(f.name)}</h2>
+          <p class="text-sm text-brand-slate">${esc(clients.join(", ") || "Sem cliente")} · ${nProc} ${nProc === 1 ? "processo" : "processos"}${nCaso ? ` e ${nCaso} ${nCaso === 1 ? "caso" : "casos"}` : ""}</p>
+        </div>
+        <div class="flex gap-2 sm:ml-auto">
+          <button type="button" data-proc="new-in-folder" class="btn-primary">Novo nesta pasta</button>
+          <button type="button" data-proc="go-back" class="text-sm text-brand-slate underline">${esc(backLabel())}</button>
+        </div>
+      </div>
+      <div class="card !p-0 overflow-x-auto">
+        <table class="w-full min-w-[640px]">
+          <thead><tr class="text-left text-xs font-medium text-brand-slate">
+            <th class="px-3 py-2">Processo ou caso</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
+          </tr></thead>
+          <tbody>${body}</tbody>
+        </table>
       </div>`;
   }
 
@@ -312,7 +371,7 @@
         </div>
         <div class="flex gap-2 sm:ml-auto">
           <button type="button" data-proc="edit" class="btn-primary">Editar</button>
-          <button type="button" data-proc="back-list" class="text-sm text-brand-slate underline">Voltar à lista</button>
+          <button type="button" data-proc="go-back" class="text-sm text-brand-slate underline">${esc(backLabel())}</button>
         </div>
       </div>
       <div class="flex gap-2 mb-4">${tabBtn("resumo", "Resumo")}${tabBtn("historico", `Histórico (${d.history.length})`)}</div>`;
@@ -329,8 +388,9 @@
             <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${p.kind === "caso" ? "Dados do caso" : "Dados do processo"}</h3>
             <dl class="grid sm:grid-cols-2 gap-3">
               ${dl("Cliente", esc(p.client_name))}
-              ${dl("Pasta", esc(folderName(p)))}
+              ${dl("Pasta", p.folder_id ? `<button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : esc(folderName(p)))}
               ${dl("Ação", esc(p.action_type))}
+              ${dl("Assunto", esc(p.subject))}
               ${dl("Foro / juízo", esc(p.court))}
               ${dl("Responsável", esc(personName(p.responsible_id)))}
               ${dl("Valor da causa", p.cause_value != null ? esc(money(p.cause_value)) : "")}
@@ -374,9 +434,11 @@
   // Formulário (criar / editar)
   // --------------------------------------------------------------------------
 
-  function openForm(id) {
+  function openForm(id, folder) {
     if (id == null) {
-      st.modal = { id: null, draft: { status: "ativo", kind: "processo", responsible_id: currentUser?.id || null }, parties: [{ name: "", role: "", is_client: false }], error: null };
+      const f = folder || null;
+      const client = f ? (st.list.find((r) => String(r.folder_id) === String(f.id) && r.client_name) || {}).client_name || "" : "";
+      st.modal = { id: null, draft: { status: "ativo", kind: "processo", responsible_id: currentUser?.id || null, folder: f ? f.name : "", client_name: client }, parties: [{ name: "", role: "", is_client: false }], error: null };
     } else {
       const p = st.detail.process;
       st.modal = { id, draft: { ...p, folder: folderName(p) }, parties: st.detail.parties.map((x) => ({ name: x.name, role: x.role || "", is_client: !!x.is_client })), error: null };
@@ -408,6 +470,7 @@
           <datalist id="dl-clients">${[...new Set(st.list.map((r) => r.client_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR")).map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist>
           <datalist id="dl-folders">${st.folders.map((f) => `<option value="${esc(f.name)}"></option>`).join("")}</datalist>
           <datalist id="dl-actions">${st.actions.map((a) => `<option value="${esc(a.name)}"></option>`).join("")}</datalist>
+          <datalist id="dl-subjects">${st.subjects.map((a) => `<option value="${esc(a.name)}"></option>`).join("")}</datalist>
           <div class="grid sm:grid-cols-2 gap-3">
             ${fld("Tipo (processo = disputa entre partes; caso = pasta individual, em geral consultivo)", `<select id="pf-kind" class="${INPUT} mt-1">${Object.entries(KINDS).map(([k, l]) => `<option value="${k}" ${d.kind === k ? "selected" : ""}>${l}</option>`).join("")}</select>`, "sm:col-span-2")}
             ${fld(`Título (padrão: Autor X Réu) <button type="button" data-proc="gen-title" class="ml-2 underline">Gerar a partir das partes</button>`, t("pf-title", d.title, 300), "sm:col-span-2")}
@@ -416,6 +479,7 @@
             ${fld("Cliente (escolha da lista ou digite um novo)", `<input id="pf-client" type="text" list="dl-clients" maxlength="200" value="${esc(d.client_name || "")}" class="${INPUT} mt-1" />`)}
             ${fld("Pasta (reúne processos e casos do mesmo cliente)", `<input id="pf-folder" type="text" list="dl-folders" maxlength="200" value="${esc(d.folder || "")}" class="${INPUT} mt-1" />`)}
             ${fld("Ação (escolha da lista ou digite uma nova)", `<input id="pf-action" type="text" list="dl-actions" maxlength="200" value="${esc(d.action_type || "")}" class="${INPUT} mt-1" />`)}
+            ${fld("Assunto (escolha da lista ou digite um novo)", `<input id="pf-subject" type="text" list="dl-subjects" maxlength="200" value="${esc(d.subject || "")}" class="${INPUT} mt-1" />`)}
             ${fld("Foro / juízo", t("pf-court", d.court, 300))}
             ${fld("Instância (ex.: 1º grau)", t("pf-instance", d.instance, 40))}
             ${respField}
@@ -483,7 +547,7 @@
     };
     const resp = $("pf-resp");
     if (resp && !resp.disabled) row.responsible_id = resp.value || null;
-    return { row, parties, folderText: v("pf-folder"), actionText: v("pf-action") };
+    return { row, parties, folderText: v("pf-folder"), actionText: v("pf-action"), subjectText: v("pf-subject") };
   }
 
   // Nomes já cadastrados (clientes e partes), para reaproveitar a mesma grafia.
@@ -534,6 +598,20 @@
     return a.name;
   }
 
+  // Acha o assunto na lista padrão ou acrescenta um novo (já padronizado).
+  async function resolveSubject(text) {
+    if (!text) return null;
+    const k = nameKey(text);
+    let a = st.subjects.find((x) => nameKey(x.name) === k);
+    if (!a) {
+      const { data, error } = await db.from("subject_types").insert({ name: stdText(text, true) }).select("id,name").single();
+      if (error) throw error;
+      a = data;
+      st.subjects.push(a);
+    }
+    return a.name;
+  }
+
   async function saveForm() {
     const m = st.modal;
     const r = readForm();
@@ -544,6 +622,7 @@
       let id = m.id;
       Object.assign(r.row, await resolveFolder(r.folderText));
       r.row.action_type = await resolveAction(r.actionText);
+      r.row.subject = await resolveSubject(r.subjectText);
       if (id == null) {
         const { data, error } = await db.from("processes").insert(r.row).select("id").single();
         if (error) throw error;
@@ -598,9 +677,8 @@
       st.modal = null;
       renderModal();
       await loadList();
-      st.view = "list";
       st.detail = null;
-      render();
+      if (!goBack()) { st.view = "list"; render(); }
       flash("Processo apagado.");
     } catch (e) {
       setModalError("Não foi possível apagar: " + (e.message || e));
@@ -638,7 +716,47 @@
   // Navegação e montagem
   // --------------------------------------------------------------------------
 
+  // Pilha de navegação: cada tela guarda de onde veio, para o Voltar levar de volta
+  // ao lugar certo (processo → pasta → lista → início).
+  function pushBack() {
+    st.back.push({ view: st.view, folderId: st.folderId, page: st.page, scroll: window.scrollY });
+  }
+
+  function backLabel() {
+    const prev = st.back[st.back.length - 1];
+    if (prev && prev.view === "folder") {
+      const f = st.folders.find((x) => String(x.id) === prev.folderId);
+      return "Voltar à pasta" + (f ? " " + f.name : "");
+    }
+    return "Voltar à lista";
+  }
+
+  function goBack() {
+    const prev = st.back.pop();
+    if (!prev) {
+      if (st.view !== "list") { st.view = "list"; st.detail = null; render(); return true; }
+      return false; // já na lista: deixa o botão do topo ir para o início
+    }
+    st.view = prev.view;
+    st.folderId = prev.folderId;
+    st.page = prev.page;
+    st.detail = null;
+    render();
+    window.scrollTo({ top: prev.scroll || 0 });
+    return true;
+  }
+
+  function openFolder(id) {
+    if (st.view !== "folder" || st.folderId !== id) pushBack();
+    st.view = "folder";
+    st.folderId = id;
+    st.detail = null;
+    render();
+    window.scrollTo({ top: 0 });
+  }
+
   async function openProcess(id, tab) {
+    if (st.view !== "detail") pushBack();
     st.view = "detail";
     st.openId = id;
     st.tab = tab || "resumo";
@@ -647,8 +765,7 @@
     try {
       await loadDetail(id);
     } catch (e) {
-      st.view = "list";
-      render();
+      goBack();
       return flash("Não foi possível abrir o processo: " + (e.message || e), "error");
     }
     render();
@@ -660,6 +777,8 @@
     if (!body) return;
     if (st.view === "detail") {
       body.innerHTML = detailHtml();
+    } else if (st.view === "folder") {
+      body.innerHTML = folderHtml();
     } else {
       // Mantém o foco na busca enquanto digita.
       const hadFocus = document.activeElement?.id === "proc-q";
@@ -674,6 +793,21 @@
   }
 
   function wire(root) {
+    // O "Voltar" do topo da aba: se há para onde voltar dentro de Processos, volta um passo;
+    // na lista sem histórico, segue para o início como antes.
+    const panel = $("panel-processos");
+    if (panel) {
+      panel.addEventListener("click", (e) => {
+        const b = e.target.closest(".back-link");
+        if (!b || !panel.contains(b)) return;
+        if (st.modal) { st.modal = null; renderModal(); }
+        if (st.view !== "list" || st.back.length) {
+          e.preventDefault();
+          e.stopPropagation();
+          goBack();
+        }
+      }, true);
+    }
     root.addEventListener("input", (e) => {
       if (e.target.id === "proc-q") {
         st.q = e.target.value;
@@ -689,6 +823,8 @@
     });
     root.addEventListener("click", (e) => {
       const t = e.target;
+      const fol = t.closest("[data-proc-folder]");
+      if (fol) return void openFolder(fol.dataset.procFolder);
       const row = t.closest("[data-proc-open]");
       if (row) return void openProcess(Number(row.dataset.procOpen));
       const tab = t.closest("[data-proc-tab]");
@@ -720,7 +856,8 @@
           return renderModal();
         }
         case "add-history": return void addHistory();
-        case "back-list": st.view = "list"; st.detail = null; return render();
+        case "go-back": case "back-list": return void goBack();
+        case "new-in-folder": return openForm(null, st.folders.find((x) => String(x.id) === st.folderId));
         case "prev": st.page = Math.max(0, st.page - 1); return render();
         case "next": st.page += 1; return render();
       }
@@ -739,7 +876,7 @@
     const d = st.modal.draft;
     const g = (id) => $(id)?.value;
     d.title = g("pf-title"); d.kind = g("pf-kind"); d.cnj_number = g("pf-cnj"); d.status = g("pf-status"); d.client_name = g("pf-client");
-    d.folder = g("pf-folder"); d.action_type = g("pf-action"); d.court = g("pf-court"); d.instance = g("pf-instance");
+    d.folder = g("pf-folder"); d.action_type = g("pf-action"); d.subject = g("pf-subject"); d.court = g("pf-court"); d.instance = g("pf-instance");
     d.distributed_on = g("pf-dist"); d.last_movement_on = g("pf-lastmov"); d.notes = g("pf-notes");
     const resp = $("pf-resp");
     if (resp && !resp.disabled) d.responsible_id = resp.value || null;
@@ -758,6 +895,8 @@
     const token = ++st.token;
     st.view = "list";
     st.detail = null;
+    st.back = [];
+    st.folderId = null;
     render();
     try {
       await loadList();
