@@ -298,6 +298,11 @@
   const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
 
   const todayISO = () => toISODate(new Date());
+  // Em cada dia, o prazo vem primeiro; depois as demais por horário.
+  const kindRank = (k) => (k === "prazo" ? 0 : 1);
+  const timeKey = (a) => (a.due_time ? String(a.due_time).slice(0, 5) : "");
+  const dayCmp = (a, b) => kindRank(a.kind) - kindRank(b.kind) || (timeKey(a) < timeKey(b) ? -1 : timeKey(a) > timeKey(b) ? 1 : a.id - b.id);
+  const actCmp = (a, b) => (a.due_date < b.due_date ? -1 : a.due_date > b.due_date ? 1 : dayCmp(a, b));
   const OPEN_ST = ["a_fazer", "em_andamento"];
   const isOpenSt = (a) => OPEN_ST.includes(a.status);
   const midnightDate = () => new Date(todayISO() + "T00:00:00");
@@ -638,7 +643,7 @@
   }
 
   function activitiesHtml(d) {
-    const byDue = (a, b) => (a.due_date + (a.due_time || "")).localeCompare(b.due_date + (b.due_time || ""));
+    const byDue = actCmp;
     const open = d.activities.filter(isOpenSt).sort(byDue);
     const done = d.activities.filter((a) => !isOpenSt(a)).sort((a, b) => b.due_date.localeCompare(a.due_date));
     // Quem acabou de concluir continua vendo a atividade (riscada) em "Em aberto" até o fim do dia.
@@ -839,6 +844,18 @@
         case "act-cancel": st.amodal = null; return renderActModal();
         case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
         case "act-delete": return void deleteActivity();
+        case "act-close": st.amodal = null; return renderActModal();
+        case "act-edit": {
+          const m = st.amodal;
+          const a = (m.getAct && m.getAct()) || m.act;
+          return openActForm(a.id, null, { ctx: m.ctx, act: a, after: m.after, backTo: m.backTo, procTitle: m.procTitle });
+        }
+        case "act-toggle": {
+          const m = st.amodal;
+          if (!m?.toggle) return;
+          act.disabled = true;
+          return void (async () => { try { await m.toggle(m.id); } finally { if (st.amodal === m) renderActModal(); } })();
+        }
         case "act-open-proc": {
           const m = st.amodal;
           if (!m || !m.process_id) return;
@@ -853,6 +870,60 @@
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.amodal) { st.amodal = null; renderActModal(); } });
   }
 
+  // Detalhes (somente leitura): é o que abre ao clicar numa atividade; "Editar" leva ao formulário.
+  function actDetailHtml() {
+    const m = st.amodal;
+    const a = (m.getAct && m.getAct()) || m.act;
+    const k = ACT_KINDS[a.kind] || ACT_KINDS.tarefa;
+    const hm = (x) => (x ? String(x).slice(0, 5) : "");
+    const dd = (label, val) => (val ? `<div><dt class="text-xs text-brand-slate">${label}</dt><dd class="text-sm text-brand-navy mt-0.5">${val}</dd></div>` : "");
+    let when = esc(formatDateBR(a.due_date));
+    if (a.end_date && a.end_date > a.due_date) when += ` a ${esc(formatDateBR(a.end_date))}`;
+    const hours = a.due_time ? esc(hm(a.due_time)) + (a.end_time ? ` às ${esc(hm(a.end_time))}` : "") : "";
+    const done = a.status === "concluida";
+    const canc = a.status === "cancelada";
+    const stTone = done ? "bg-emerald-50 text-emerald-700" : canc ? "bg-slate-100 text-slate-600" : "bg-amber-50 text-amber-700";
+    let stTxt = ACT_STATUS[a.status] || a.status;
+    if (done && a.completed_at) stTxt += ` em ${new Date(a.completed_at).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" })}${a.completed_by && personName(a.completed_by) ? " por " + personName(a.completed_by) : ""}`;
+    const resp = a.responsible_id ? personName(a.responsible_id) || "—" : a.responsible_label || "Sem responsável";
+    const others = (a.participants || []).filter((id) => id !== a.responsible_id).map((id) => personName(id) || "—");
+    const loc = a.location ? (/^https?:\/\//i.test(a.location) ? `<a href="${esc(a.location)}" target="_blank" rel="noopener noreferrer" class="underline break-all">${esc(a.location)}</a>` : esc(a.location)) : "";
+    const proc = a.process_id
+      ? `${esc(m.procTitle || "—")}${m.ctx !== "detail" ? ` <button type="button" data-proc="act-open-proc" class="underline ml-1 text-xs">Abrir processo</button>` : ""}`
+      : `${a.context_label ? esc(a.context_label) + " · " : ""}Sem processo (atividade avulsa)`;
+    const tags = (a.tags || []).map((x) => `<span class="ag-tag">${esc(x)}</span>`).join(" ");
+    return `
+      <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="amodal-backdrop">
+        <div class="card w-full max-w-xl mt-6" role="dialog" aria-modal="true" aria-label="Detalhes da atividade">
+          <div class="flex items-start gap-2 mb-1">${actBadge(a.kind)}<span class="text-[11px] font-medium rounded px-1.5 py-0.5 ${stTone}">${esc(stTxt)}</span></div>
+          <h3 class="font-heading text-lg font-semibold text-brand-navy mb-4 break-words ${done || canc ? "line-through" : ""}">${esc(a.title)}</h3>
+          <dl class="grid sm:grid-cols-2 gap-x-4 gap-y-3">
+            ${dd("Data", when)}
+            ${dd("Horário", hours)}
+            ${dd("Responsável", esc(resp))}
+            ${dd("Envolvidos", others.length ? esc(others.join(", ")) : "")}
+            ${dd("Prioridade", a.priority ? esc(PRIORITIES[a.priority] || a.priority) : "")}
+            ${dd("Alerta", a.alert_days ? `${esc(a.alert_days)} ${a.alert_days === 1 ? "dia" : "dias"} antes` : "")}
+            <div class="sm:col-span-2">${dd("Processo ou caso", proc)}</div>
+            ${loc ? `<div class="sm:col-span-2">${dd("Local ou link", loc)}</div>` : ""}
+            ${tags ? `<div class="sm:col-span-2">${dd("Etiquetas", tags)}</div>` : ""}
+            ${a.notes ? `<div class="sm:col-span-2"><dt class="text-xs text-brand-slate">Observações</dt><dd class="text-sm text-brand-navy mt-0.5 whitespace-pre-wrap break-words">${esc(a.notes)}</dd></div>` : ""}
+          </dl>
+          <div class="mt-5 flex flex-wrap items-center gap-3">
+            <button type="button" data-proc="act-edit" class="btn-primary">Editar</button>
+            ${canc || !m.toggle ? "" : `<button type="button" data-proc="act-toggle" class="px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white">${done ? "Reabrir" : "Marcar como concluída"}</button>`}
+            <button type="button" data-proc="act-close" class="text-sm text-brand-slate underline sm:ml-auto">Fechar</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  // ctx: { ctx: "detail"|"agenda", after, backTo, procTitle, toggle(id), getAct() }
+  function openActDetails(a, ctx) {
+    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null };
+    renderActModal();
+  }
+
   function renderActModal() {
     let host = $("act-modal-host");
     if (!host) {
@@ -861,8 +932,8 @@
       document.body.appendChild(host);
     }
     wireActModal(host);
-    host.innerHTML = st.amodal ? actModalHtml() : "";
-    if (st.amodal) $("af-title")?.focus();
+    host.innerHTML = !st.amodal ? "" : st.amodal.view === "detail" ? actDetailHtml() : actModalHtml();
+    if (st.amodal && st.amodal.view !== "detail") $("af-title")?.focus();
   }
 
   function readActForm() {
@@ -1460,7 +1531,12 @@
       const tg = t.closest("[data-act-toggle]");
       if (tg) return void toggleActivity(Number(tg.dataset.actToggle));
       const ae = t.closest("[data-act-edit]");
-      if (ae) return openActForm(Number(ae.dataset.actEdit));
+      if (ae) {
+        const id = Number(ae.dataset.actEdit);
+        const a = st.detail?.activities.find((x) => x.id === id);
+        if (a) openActDetails(a, { ctx: "detail", procTitle: st.detail?.process?.title || "", toggle: toggleActivity, getAct: () => st.detail?.activities.find((x) => x.id === id) });
+        return;
+      }
       const aa = t.closest("[data-act-add]");
       if (aa) { aa.closest("details")?.removeAttribute("open"); return openActForm(null, aa.dataset.actAdd); }
       const tsd = t.closest("[data-ts-del]");
@@ -1611,7 +1687,7 @@
       db.from("process_timesheets").select("minutes").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
     ]);
     if (ts.error) throw ts.error;
-    md.acts = acts;
+    md.acts = acts.sort(actCmp);
     md.procs = await procTitles(acts.map((a) => a.process_id));
     md.minutes = (ts.data || []).reduce((n, r) => n + (r.minutes || 0), 0);
     md.loaded = true;
@@ -1852,8 +1928,9 @@
       if (op) {
         const a = md.acts.find((x) => x.id === Number(op.dataset.mdOpen));
         if (!a) return;
-        if (a.process_id) return void openFromHome(a.process_id, null, a.id);
-        openAvulsa(a, () => renderMeuDia(), "home");
+        const id = a.id;
+        const p = md.procs.get(a.process_id);
+        void ensurePeople().catch(() => {}).then(() => openActDetails(a, { ctx: "agenda", after: () => renderMeuDia(), backTo: "home", procTitle: p?.title || a.context_label || "", toggle: completeFromHome, getAct: () => md.acts.find((x) => x.id === id) || a }));
       }
     });
   }
@@ -1974,12 +2051,6 @@
     setPeople(data);
   }
 
-  // Abre uma atividade que não pertence a nenhum processo (avulsa).
-  async function openAvulsa(a, after, backTo) {
-    try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir a atividade: " + (e.message || e)); }
-    openActForm(a.id, null, { ctx: "agenda", act: a, after, backTo, procTitle: "" });
-  }
-
   const isoAdd = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return toISODate(d); };
   const mondayOf = (iso) => toISODate(getMondayOfWeek(new Date(iso + "T00:00:00")));
   const monthStart = (iso) => iso.slice(0, 8) + "01";
@@ -2050,7 +2121,7 @@
     });
     const missing = [...new Set(acts.map((a) => a.process_id).filter((id) => id != null && !ag.procs.has(id)))];
     if (missing.length) (await procTitles(missing)).forEach((p, id) => ag.procs.set(id, p));
-    if (ag.sumOpen === kind) { ag.sumActs = acts; ag.sumLoaded = true; }
+    if (ag.sumOpen === kind) { ag.sumActs = acts.sort(actCmp); ag.sumLoaded = true; }
   }
 
   async function agToggleSum(kind) {
@@ -2088,8 +2159,7 @@
       }
       return true;
     });
-    const tkey = (a) => (a.due_time ? String(a.due_time).slice(0, 5) : "");
-    return out.sort((a, b) => (a.due_date < b.due_date ? -1 : a.due_date > b.due_date ? 1 : tkey(a) < tkey(b) ? -1 : tkey(a) > tkey(b) ? 1 : a.id - b.id));
+    return out.sort(actCmp);
   }
 
   function agAvatars(a) {
@@ -2168,7 +2238,7 @@
     const t = todayISO();
     const cols = Array.from({ length: 7 }, (_, i) => isoAdd(from, i)).map((d) => {
       const dt = new Date(d + "T00:00:00");
-      const list = acts.filter((a) => onDay(a, d));
+      const list = acts.filter((a) => onDay(a, d)).sort(dayCmp);
       return `<div class="ag-col ${d === t ? "is-today" : ""} ${d === ag.selDay ? "is-sel" : ""}" data-ag-day="${d}">
         <div class="ag-colhead"><button type="button" data-ag-day="${d}" class="ag-dayno"><small>${WEEKDAYS[dt.getDay()]}</small>${dt.getDate()}</button><button type="button" data-ag-new-day="${d}" class="ag-plus" title="Nova atividade neste dia" aria-label="Nova atividade neste dia">+</button></div>
         <div class="ag-chips">${list.length ? list.map(agChip).join("") : `<span class="ag-empty">—</span>`}</div></div>`;
@@ -2183,7 +2253,7 @@
     const head = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"].map((w) => `<div class="ag-wd">${w}</div>`).join("");
     let cells = "";
     for (let d = from; d <= to; d = isoAdd(d, 1)) {
-      const list = acts.filter((a) => onDay(a, d));
+      const list = acts.filter((a) => onDay(a, d)).sort(dayCmp);
       const shownList = list.slice(0, 3);
       const more = list.length - shownList.length;
       cells += `<div class="ag-cell ${d.slice(0, 7) !== cur ? "is-out" : ""} ${d === t ? "is-today" : ""} ${d === ag.selDay ? "is-sel" : ""}" data-ag-day="${d}">
@@ -2284,7 +2354,7 @@
   function agDayPanelHtml(acts) {
     const d = ag.selDay;
     if (!d) return `<aside class="card text-sm text-brand-slate">Clique num dia para ver o que há nele.</aside>`;
-    const list = acts.filter((a) => onDay(a, d));
+    const list = acts.filter((a) => onDay(a, d)).sort(dayCmp);
     const long = longDate(d);
     return `<aside class="card">
       <div class="flex items-start justify-between gap-2 mb-2">
@@ -2348,7 +2418,7 @@
     if (!a) return;
     try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir a atividade: " + (e.message || e)); }
     const p = ag.procs.get(a.process_id);
-    openActForm(id, null, { ctx: "agenda", act: a, after: agReload, backTo: "agenda", procTitle: p?.title || a.context_label || "" });
+    openActDetails(a, { ctx: "agenda", after: agReload, backTo: "agenda", procTitle: p?.title || a.context_label || "", toggle: agToggle, getAct: () => agFind(id) || a });
   }
 
   async function agNew(kind, date) {
