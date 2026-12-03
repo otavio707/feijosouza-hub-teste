@@ -120,6 +120,10 @@
     folders: [],
     actions: [],
     subjects: [],
+    openActs: [],
+    listView: "lista", // "lista" | "pastas"
+    actFilter: "abertas",
+    amodal: null,
     loaded: false,
     q: "",
     fStatus: "ativo",
@@ -174,8 +178,16 @@
   // Dados
   // --------------------------------------------------------------------------
 
+  function fetchOpenActs() {
+    return fetchAll(() => db.from("process_activities").select("id,process_id,kind,title,due_date,status,responsible_id").neq("status", "concluida").order("due_date").order("id"));
+  }
+
+  async function loadOpenActs() {
+    st.openActs = await fetchOpenActs();
+  }
+
   async function loadList() {
-    const [list, parties, people, folders, actions, subjects] = await Promise.all([
+    const [list, parties, people, folders, actions, subjects, openActs] = await Promise.all([
       fetchAll(() =>
         db.from("processes")
           .select("id,cnj_number,title,client_name,folder,folder_id,kind,action_type,subject,court,instance,status,responsible_id,last_movement_on")
@@ -189,26 +201,32 @@
       fetchAll(() => db.from("folders").select("id,name").order("id")),
       fetchAll(() => db.from("action_types").select("id,name").order("id")),
       fetchAll(() => db.from("subject_types").select("id,name").order("id")),
+      fetchOpenActs(),
     ]);
     st.list = list;
     st.parties = parties;
     st.people = people;
     st.folders = folders.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.actions = actions.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+    st.openActs = openActs;
     st.subjects = subjects.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
     st.loaded = true;
   }
 
   async function loadDetail(id) {
-    const [p, parties, history] = await Promise.all([
+    const [p, parties, history, acts, sheets] = await Promise.all([
       db.from("processes").select("*").eq("id", id).single(),
       db.from("process_parties").select("*").eq("process_id", id).order("id"),
       db.from("process_history").select("*").eq("process_id", id).order("occurred_on", { ascending: false }).order("id", { ascending: false }),
+      db.from("process_activities").select("*").eq("process_id", id).order("due_date").order("id"),
+      db.from("process_timesheets").select("*").eq("process_id", id).order("work_date", { ascending: false }).order("id", { ascending: false }),
     ]);
     if (p.error) throw p.error;
     if (parties.error) throw parties.error;
     if (history.error) throw history.error;
-    st.detail = { process: p.data, parties: parties.data || [], history: history.data || [] };
+    if (acts.error) throw acts.error;
+    if (sheets.error) throw sheets.error;
+    st.detail = { process: p.data, parties: parties.data || [], history: history.data || [], activities: acts.data || [], timesheets: sheets.data || [] };
   }
 
   // --------------------------------------------------------------------------
@@ -241,8 +259,72 @@
       .sort((a, b) => String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
   }
 
+  // --------------------------------------------------------------------------
+  // Apoio: atividades, prazos e horas
+  // --------------------------------------------------------------------------
+
+  const ACT_KINDS = {
+    prazo: { label: "Prazo", done: "Prazo concluído", badge: "bg-rose-50 text-rose-700 border-rose-200" },
+    audiencia: { label: "Audiência", done: "Audiência concluída", badge: "bg-violet-50 text-violet-700 border-violet-200" },
+    evento: { label: "Evento", done: "Evento concluído", badge: "bg-sky-50 text-sky-700 border-sky-200" },
+    tarefa: { label: "Tarefa", done: "Tarefa concluída", badge: "bg-slate-50 text-slate-700 border-slate-200" },
+  };
+  const ACT_STATUS = { a_fazer: "A fazer", em_andamento: "Em andamento", concluida: "Concluída" };
+  const HIST_KINDS = { andamento: "Andamento", nota: "Anotação", publicacao: "Publicação", atividade: "Atividade" };
+  const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
+
+  const todayISO = () => toISODate(new Date());
+  const clip = (s, n) => { const t = String(s || "").replace(/\s+/g, " ").trim(); return t.length > n ? t.slice(0, n).trimEnd() + "…" : t; };
+  function daysUntil(iso) {
+    return Math.round((new Date(iso + "T00:00:00") - new Date(todayISO() + "T00:00:00")) / 86400000);
+  }
+  function dueClass(iso) {
+    const d = daysUntil(iso);
+    return d < 0 ? "text-rose-700 font-medium" : d <= 7 ? "text-amber-700 font-medium" : "text-brand-slate";
+  }
+  const dueText = (a) => formatDateBR(a.due_date) + (a.due_time ? " " + String(a.due_time).slice(0, 5) : "");
+  const actBadge = (k) => {
+    const c = ACT_KINDS[k] || ACT_KINDS.tarefa;
+    return `<span class="inline-block text-[11px] font-medium border rounded px-1.5 py-0.5 ${c.badge}">${c.label}</span>`;
+  };
+  function fmtMin(m) {
+    m = Number(m) || 0;
+    const h = Math.floor(m / 60);
+    const r = m % 60;
+    return h ? (r ? `${h}h${String(r).padStart(2, "0")}` : `${h}h`) : `${r}min`;
+  }
+  // Aceita "1:30", "01:30", "1h30", "2h" e "45min".
+  function parseDuration(text) {
+    const s = String(text || "").trim().toLowerCase().replace(/\s+/g, "");
+    let m;
+    if ((m = s.match(/^(\d{1,2}):([0-5]\d)$/))) return Number(m[1]) * 60 + Number(m[2]);
+    if ((m = s.match(/^(\d{1,2})h([0-5]?\d)?(?:min)?$/))) return Number(m[1]) * 60 + Number(m[2] || 0);
+    if ((m = s.match(/^(\d{1,4})(?:min|m)$/))) return Number(m[1]);
+    return null;
+  }
+  function openActsByProc() {
+    const map = new Map();
+    for (const a of st.openActs) {
+      if (!map.has(a.process_id)) map.set(a.process_id, []);
+      map.get(a.process_id).push(a);
+    }
+    return map;
+  }
+  function nextActCell(list) {
+    if (!list || !list.length) return `<span class="text-brand-slate">—</span>`;
+    const a = list[0];
+    return `${actBadge(a.kind)} <span class="text-xs ${dueClass(a.due_date)}">${esc(formatDateBR(a.due_date))}</span>${list.length > 1 ? `<p class="text-xs text-brand-slate">+${list.length - 1} em aberto</p>` : ""}`;
+  }
+  const canTouch = (createdBy) => isAdmin() || createdBy === currentUser?.id;
+
+  // --------------------------------------------------------------------------
+  // Lista
+  // --------------------------------------------------------------------------
+
   function listHtml() {
+    if (st.listView === "pastas") return foldersGridHtml();
     const rows = filtered();
+    const acts = openActsByProc();
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     if (st.page >= pages) st.page = pages - 1;
     const slice = rows.slice(st.page * PAGE_SIZE, (st.page + 1) * PAGE_SIZE);
@@ -250,7 +332,7 @@
       `<option value="">Todos os responsáveis</option><option value="__mine" ${st.fResp === "__mine" ? "selected" : ""}>Meus processos</option>` +
       st.people.map((p) => `<option value="${esc(p.id)}" ${st.fResp === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("") +
       `<option value="__none" ${st.fResp === "__none" ? "selected" : ""}>Sem responsável</option>`;
-    const statusOpts = [["ativo", "Ativos"], ["todos", "Todos"], ["suspenso", "Suspensos"], ["arquivado", "Arquivados"], ["encerrado", "Encerrados"]]
+    const statusOpts = [["ativo", "Ativos"], ["todos", "Todas as situações"], ["suspenso", "Suspensos"], ["arquivado", "Arquivados"], ["encerrado", "Encerrados"]]
       .map(([k, l]) => `<option value="${k}" ${st.fStatus === k ? "selected" : ""}>${l}</option>`).join("");
     const kindOpts = [["", "Processos e casos"], ["processo", "Só processos"], ["caso", "Só casos"]]
       .map(([k, l]) => `<option value="${k}" ${st.fKind === k ? "selected" : ""}>${l}</option>`).join("");
@@ -266,23 +348,23 @@
             </td>
             <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${folderLink(r)}</td>
             <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.subject ? `<p class="text-xs text-brand-slate">${esc(r.subject)}</p>` : ""}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
+            <td class="px-3 py-2 align-top text-sm">${nextActCell(acts.get(r.id))}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap" title="${esc(personName(r.responsible_id))}">${esc(initials(personName(r.responsible_id)) || "—")}</td>
             <td class="px-3 py-2 align-top text-sm whitespace-nowrap">${r.last_movement_on ? esc(formatDateBR(r.last_movement_on)) : "—"}</td>
           </tr>`).join("")
-      : `<tr><td colspan="5" class="px-3 py-6 text-sm text-brand-slate text-center">${st.list.length ? "Nenhum processo com esses filtros." : "Ainda não há processos cadastrados."}</td></tr>`;
+      : `<tr><td colspan="6" class="px-3 py-6 text-sm text-brand-slate text-center">${st.list.length ? "Nenhum registro com esses filtros." : "Ainda não há processos cadastrados."}</td></tr>`;
     return `
+      ${toolbarHtml()}
       <div class="flex flex-wrap items-center gap-2 mb-3">
-        <input id="proc-q" type="search" value="${esc(st.q)}" placeholder="Buscar por nome, número, cliente ou parte" class="${INPUT} sm:max-w-sm" />
         <select id="proc-fkind" class="${INPUT} sm:w-auto">${kindOpts}</select>
         <select id="proc-ffolder" class="${INPUT} sm:w-auto sm:max-w-[14rem]">${folderOpts}</select>
         <select id="proc-fstatus" class="${INPUT} sm:w-auto">${statusOpts}</select>
         <select id="proc-fresp" class="${INPUT} sm:w-auto">${respOpts}</select>
-        <button type="button" data-proc="new" class="btn-primary sm:ml-auto">Novo processo ou caso</button>
       </div>
       <div class="card !p-0 overflow-x-auto">
-        <table class="w-full min-w-[720px]">
+        <table class="w-full min-w-[820px]">
           <thead><tr class="text-left text-xs font-medium text-brand-slate">
-            <th class="px-3 py-2">Processo</th><th class="px-3 py-2">Cliente e pasta</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
+            <th class="px-3 py-2">Processo ou caso</th><th class="px-3 py-2">Cliente e pasta</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Próxima atividade</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
           </tr></thead>
           <tbody>${body}</tbody>
         </table>
@@ -294,6 +376,67 @@
           <span>Página ${st.page + 1} de ${pages}</span>
           <button type="button" data-proc="next" class="underline ${st.page >= pages - 1 ? "opacity-40 pointer-events-none" : ""}">Próxima</button></span>` : ""}
       </div>`;
+  }
+
+  // Resumo do topo, alternância Lista/Pastas, busca e botão de novo registro.
+  function toolbarHtml() {
+    const today = todayISO();
+    const ativos = st.list.filter((r) => r.status === "ativo");
+    const nProc = ativos.filter((r) => r.kind !== "caso").length;
+    const nCaso = ativos.length - nProc;
+    const late = st.openActs.filter((a) => a.due_date < today).length;
+    const week = st.openActs.filter((a) => a.due_date >= today && daysUntil(a.due_date) <= 7).length;
+    const tile = (n, label, cls = "text-brand-navy") => `<div class="card !py-3"><p class="text-2xl font-heading font-semibold ${cls}">${n}</p><p class="text-xs text-brand-slate">${label}</p></div>`;
+    const seg = (k, l) => `<button type="button" data-proc-view="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.listView === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}</button>`;
+    return `
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
+        ${tile(nProc, "processos ativos")}
+        ${tile(nCaso, "casos ativos")}
+        ${tile(week, "atividades nos próximos 7 dias")}
+        ${tile(late, "atividades atrasadas", late ? "text-rose-700" : "text-brand-navy")}
+      </div>
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        <div class="flex gap-1 mr-1">${seg("lista", "Lista")}${seg("pastas", `Pastas (${st.folders.length})`)}</div>
+        <input id="proc-q" type="search" value="${esc(st.q)}" placeholder="${st.listView === "pastas" ? "Buscar pasta ou cliente" : "Buscar por nome, número, cliente ou parte"}" class="${INPUT} sm:max-w-sm" />
+        <button type="button" data-proc="new" class="btn-primary sm:ml-auto">Novo processo ou caso</button>
+      </div>`;
+  }
+
+  // Visão em cartões: uma pasta por cartão.
+  function foldersGridHtml() {
+    const q = norm(st.q).trim();
+    const byFolder = new Map();
+    for (const r of st.list) {
+      if (!r.folder_id) continue;
+      const k = String(r.folder_id);
+      if (!byFolder.has(k)) byFolder.set(k, []);
+      byFolder.get(k).push(r);
+    }
+    const acts = openActsByProc();
+    const cards = st.folders
+      .map((f) => {
+        const rows = byFolder.get(String(f.id)) || [];
+        const clients = [...new Set(rows.map((r) => r.client_name).filter(Boolean))];
+        const nCaso = rows.filter((r) => r.kind === "caso").length;
+        const open = rows.flatMap((r) => acts.get(r.id) || []).sort((a, b) => a.due_date.localeCompare(b.due_date));
+        return { f, rows, clients, nCaso, nProc: rows.length - nCaso, open };
+      })
+      .filter((c) => !q || norm([c.f.name, ...c.clients].join(" ")).includes(q))
+      .sort((a, b) => b.rows.length - a.rows.length || a.f.name.localeCompare(b.f.name, "pt-BR"));
+    const loose = st.list.filter((r) => !r.folder_id).length;
+    const html = cards.length
+      ? cards.map((c) => `
+        <button type="button" data-proc-folder="${esc(c.f.id)}" class="card text-left hover:shadow-md transition-shadow">
+          <p class="font-heading text-base font-semibold text-brand-navy">${esc(c.f.name)}</p>
+          <p class="text-xs text-brand-slate mt-0.5">${esc(clip(c.clients.join(", "), 90) || "Sem cliente")}</p>
+          <p class="text-sm text-brand-navy mt-3">${c.nProc} ${c.nProc === 1 ? "processo" : "processos"}${c.nCaso ? ` · ${c.nCaso} ${c.nCaso === 1 ? "caso" : "casos"}` : ""}</p>
+          <p class="text-xs mt-1 ${c.open.length ? dueClass(c.open[0].due_date) : "text-brand-slate"}">${c.open.length ? `${c.open.length} em aberto · próxima ${esc(formatDateBR(c.open[0].due_date))}` : "Nenhuma atividade em aberto"}</p>
+        </button>`).join("")
+      : `<p class="text-sm text-brand-slate">Nenhuma pasta encontrada.</p>`;
+    return `
+      ${toolbarHtml()}
+      <p class="text-sm text-brand-slate mb-3">Pasta reúne os processos e casos de um mesmo cliente (a partir de 3 registros). ${loose} ${loose === 1 ? "registro está" : "registros estão"} sem pasta; use a Lista com o filtro "Sem pasta" para vê-los.</p>
+      <div class="grid sm:grid-cols-2 lg:grid-cols-3 gap-3">${html}</div>`;
   }
 
   // Nome da pasta como link: abre a página da pasta (sem abrir o processo).
@@ -312,6 +455,7 @@
   function folderHtml() {
     const f = st.folders.find((x) => String(x.id) === st.folderId);
     if (!f) return `<p class="text-sm text-brand-slate">Pasta não encontrada.</p>`;
+    const acts = openActsByProc();
     const rows = st.list
       .filter((r) => String(r.folder_id) === String(f.id))
       .sort((a, b) => (a.kind === b.kind ? 0 : a.kind === "processo" ? -1 : 1) || String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
@@ -325,6 +469,7 @@
           <p class="text-xs text-brand-slate">${r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + esc(r.cnj_number) : "") : esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
         </td>
         <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.subject ? `<p class="text-xs text-brand-slate">${esc(r.subject)}</p>` : ""}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
+        <td class="px-3 py-2 align-top text-sm">${nextActCell(acts.get(r.id))}</td>
         <td class="px-3 py-2 align-top text-sm whitespace-nowrap" title="${esc(personName(r.responsible_id))}">${esc(initials(personName(r.responsible_id)) || "—")}</td>
         <td class="px-3 py-2 align-top text-sm whitespace-nowrap">${r.last_movement_on ? esc(formatDateBR(r.last_movement_on)) : "—"}</td>
       </tr>`).join("");
@@ -333,7 +478,7 @@
         <div class="min-w-0">
           <p class="text-xs text-brand-slate">Pasta</p>
           <h2 class="font-heading text-lg font-semibold text-brand-navy">${esc(f.name)}</h2>
-          <p class="text-sm text-brand-slate">${esc(clients.join(", ") || "Sem cliente")} · ${nProc} ${nProc === 1 ? "processo" : "processos"}${nCaso ? ` e ${nCaso} ${nCaso === 1 ? "caso" : "casos"}` : ""}</p>
+          <p class="text-sm text-brand-slate">${esc(clip(clients.join(", "), 200) || "Sem cliente")} · ${nProc} ${nProc === 1 ? "processo" : "processos"}${nCaso ? ` e ${nCaso} ${nCaso === 1 ? "caso" : "casos"}` : ""}</p>
         </div>
         <div class="flex gap-2 sm:ml-auto">
           <button type="button" data-proc="new-in-folder" class="btn-primary">Novo nesta pasta</button>
@@ -341,9 +486,9 @@
         </div>
       </div>
       <div class="card !p-0 overflow-x-auto">
-        <table class="w-full min-w-[640px]">
+        <table class="w-full min-w-[720px]">
           <thead><tr class="text-left text-xs font-medium text-brand-slate">
-            <th class="px-3 py-2">Processo ou caso</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
+            <th class="px-3 py-2">Processo ou caso</th><th class="px-3 py-2">Ação, assunto e foro</th><th class="px-3 py-2">Próxima atividade</th><th class="px-3 py-2">Resp.</th><th class="px-3 py-2">Últ. mov.</th>
           </tr></thead>
           <tbody>${body}</tbody>
         </table>
@@ -351,7 +496,7 @@
   }
 
   // --------------------------------------------------------------------------
-  // Pasta do processo
+  // Processo ou caso: Resumo / Atividades / Histórico / Timesheet
   // --------------------------------------------------------------------------
 
   function dl(label, value) {
@@ -362,57 +507,187 @@
     const d = st.detail;
     if (!d) return `<p class="text-sm text-brand-slate">Carregando…</p>`;
     const p = d.process;
-    const tabBtn = (k, l) => `<button type="button" data-proc-tab="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.tab === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}</button>`;
+    const open = d.activities.filter((a) => a.status !== "concluida");
+    const totalMin = d.timesheets.reduce((s, x) => s + x.minutes, 0);
+    const tabBtn = (k, l, badge) => `<button type="button" data-proc-tab="${k}" class="px-3 py-1.5 text-sm rounded-full whitespace-nowrap ${st.tab === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}${badge ? ` <span class="ml-1 text-[11px] rounded-full px-1.5 ${st.tab === k ? "bg-white/20" : "bg-slate-100"}">${badge}</span>` : ""}</button>`;
+    const addItem = (k, l) => `<button type="button" data-act-add="${k}" class="block w-full text-left px-3 py-1.5 text-sm hover:bg-slate-50">${l}</button>`;
     const header = `
       <div class="flex flex-wrap items-start gap-3 mb-4">
         <div class="min-w-0">
           <h2 class="font-heading text-lg font-semibold text-brand-navy">${esc(p.title)}</h2>
           <p class="text-sm text-brand-slate">${esc(KINDS[p.kind] || "Processo")}${p.kind === "caso" ? (p.cnj_number ? ` · ${esc(p.cnj_number)}` : "") : ` · ${esc(p.cnj_number || "Sem número")}`} · ${esc(STATUS[p.status] || p.status)}${p.instance ? ` · ${esc(p.instance)}` : ""}</p>
+          <p class="text-sm text-brand-slate">Cliente: ${esc(p.client_name || "—")}${p.folder_id ? ` · Pasta: <button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : ""} · Responsável: ${esc(personName(p.responsible_id) || "—")}</p>
         </div>
-        <div class="flex gap-2 sm:ml-auto">
-          <button type="button" data-proc="edit" class="btn-primary">Editar</button>
+        <div class="flex items-center gap-2 sm:ml-auto">
+          <details class="relative" data-proc-menu>
+            <summary class="btn-primary cursor-pointer list-none select-none">+ Adicionar</summary>
+            <div class="absolute right-0 mt-1 w-44 rounded-lg border border-slate-200 bg-white shadow-lg z-30 py-1">
+              ${addItem("prazo", "Prazo")}${addItem("audiencia", "Audiência")}${addItem("tarefa", "Tarefa")}${addItem("evento", "Evento")}
+              <div class="border-t border-slate-100 my-1"></div>
+              <button type="button" data-proc="add-hist-menu" class="block w-full text-left px-3 py-1.5 text-sm hover:bg-slate-50">Histórico manual</button>
+              <button type="button" data-proc="add-ts-menu" class="block w-full text-left px-3 py-1.5 text-sm hover:bg-slate-50">Horas (timesheet)</button>
+            </div>
+          </details>
+          <button type="button" data-proc="edit" class="text-sm underline text-brand-navy">Editar</button>
           <button type="button" data-proc="go-back" class="text-sm text-brand-slate underline">${esc(backLabel())}</button>
         </div>
       </div>
-      <div class="flex gap-2 mb-4">${tabBtn("resumo", "Resumo")}${tabBtn("historico", `Histórico (${d.history.length})`)}</div>`;
+      <div class="flex gap-2 mb-4 overflow-x-auto">${tabBtn("resumo", "Resumo")}${tabBtn("atividades", "Atividades", open.length || "")}${tabBtn("historico", "Histórico", d.history.length || "")}${tabBtn("timesheet", "Timesheet", totalMin ? fmtMin(totalMin) : "")}</div>`;
     let body;
-    if (st.tab === "historico") {
-      body = historyHtml(d);
-    } else {
-      const parties = d.parties.length
-        ? `<ul class="text-sm space-y-1">${d.parties.map((x) => `<li><span class="text-brand-navy">${esc(x.name)}</span> <span class="text-xs text-brand-slate">${esc(x.role || "")}${x.is_client ? " · cliente" : ""}</span></li>`).join("")}</ul>`
-        : `<p class="text-sm text-brand-slate">Nenhuma parte cadastrada.</p>`;
-      body = `
-        <div class="grid lg:grid-cols-2 gap-4">
+    if (st.tab === "atividades") body = activitiesHtml(d);
+    else if (st.tab === "historico") body = historyHtml(d);
+    else if (st.tab === "timesheet") body = timesheetHtml(d);
+    else body = summaryHtml(d);
+    return header + body;
+  }
+
+  function summaryHtml(d) {
+    const p = d.process;
+    const open = d.activities.filter((a) => a.status !== "concluida");
+    const parties = d.parties.length
+      ? `<ul class="text-sm space-y-1">${d.parties.map((x) => `<li><span class="text-xs text-brand-slate inline-block w-32">${esc(x.role || "Parte")}</span> <span class="text-brand-navy">${esc(x.name)}</span>${x.is_client ? ` <span class="text-[11px] rounded bg-slate-100 px-1.5 py-0.5 text-brand-slate">cliente</span>` : ""}</li>`).join("")}</ul>`
+      : `<p class="text-sm text-brand-slate">Nenhuma parte cadastrada.</p>`;
+    const nextList = open.length
+      ? `<ul class="divide-y divide-slate-100">${open.slice(0, 5).map((a) => `
+          <li class="py-2 flex items-start gap-2">
+            <input type="checkbox" data-act-toggle="${a.id}" class="mt-1" title="Marcar como concluída" />
+            <button type="button" data-act-edit="${a.id}" class="text-left min-w-0">
+              <p class="text-sm text-brand-navy">${actBadge(a.kind)} ${esc(a.title)}</p>
+              <p class="text-xs ${dueClass(a.due_date)}">${esc(dueText(a))}${a.responsible_id ? ` · ${esc(personName(a.responsible_id))}` : ""}</p>
+            </button>
+          </li>`).join("")}</ul>${open.length > 5 ? `<button type="button" data-proc-tab="atividades" class="mt-2 text-xs underline text-brand-slate">Ver as ${open.length} atividades em aberto</button>` : ""}`
+      : `<p class="text-sm text-brand-slate">Nenhuma atividade em aberto.</p>`;
+    const lastHist = d.history.length
+      ? `<ul class="divide-y divide-slate-100">${d.history.slice(0, 4).map((h) => `
+          <li class="py-2">
+            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}</p>
+            <p class="text-sm text-brand-navy">${esc(clip(h.body, 260))}</p>
+          </li>`).join("")}</ul><button type="button" data-proc-tab="historico" class="mt-2 text-xs underline text-brand-slate">Ver histórico completo (${d.history.length})</button>`
+      : `<p class="text-sm text-brand-slate">Nenhum lançamento no histórico.</p>`;
+    const total = d.timesheets.reduce((s, x) => s + x.minutes, 0);
+    const monthKey = todayISO().slice(0, 7);
+    const month = d.timesheets.filter((x) => String(x.work_date).startsWith(monthKey)).reduce((s, x) => s + x.minutes, 0);
+    return `
+      <div class="grid lg:grid-cols-3 gap-4">
+        <div class="lg:col-span-2 space-y-4">
           <div class="card">
             <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${p.kind === "caso" ? "Dados do caso" : "Dados do processo"}</h3>
             <dl class="grid sm:grid-cols-2 gap-3">
-              ${dl("Cliente", esc(p.client_name))}
-              ${dl("Pasta", p.folder_id ? `<button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : esc(folderName(p)))}
               ${dl("Ação", esc(p.action_type))}
               ${dl("Assunto", esc(p.subject))}
+              ${dl("Número", esc(p.cnj_number))}
               ${dl("Foro / juízo", esc(p.court))}
-              ${dl("Responsável", esc(personName(p.responsible_id)))}
               ${dl("Valor da causa", p.cause_value != null ? esc(money(p.cause_value)) : "")}
               ${dl("Distribuído em", p.distributed_on ? esc(formatDateBR(p.distributed_on)) : "")}
               ${dl("Última movimentação", p.last_movement_on ? esc(formatDateBR(p.last_movement_on)) : "")}
+              ${dl("Pasta", p.folder_id ? `<button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : esc(folderName(p)))}
             </dl>
             ${p.notes ? `<div class="mt-4"><p class="text-xs text-brand-slate">Observações</p><p class="text-sm text-brand-navy whitespace-pre-wrap">${esc(p.notes)}</p></div>` : ""}
+            <div class="border-t border-slate-100 mt-4 pt-4">
+              <p class="text-xs text-brand-slate mb-2">Partes</p>
+              ${parties}
+            </div>
+          </div>
+        </div>
+        <div class="space-y-4">
+          <div class="card">
+            <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Próximas atividades</h3>
+            ${nextList}
           </div>
           <div class="card">
-            <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">Partes</h3>
-            ${parties}
+            <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Últimos históricos</h3>
+            ${lastHist}
           </div>
-        </div>`;
-    }
-    return header + body;
+          <div class="card">
+            <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Timesheet</h3>
+            <dl class="grid grid-cols-2 gap-3">${dl("Total lançado", esc(fmtMin(total)))}${dl("Neste mês", esc(fmtMin(month)))}</dl>
+            <button type="button" data-proc="add-ts-menu" class="mt-3 text-xs underline text-brand-slate">Lançar horas</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function activitiesHtml(d) {
+    const open = d.activities.filter((a) => a.status !== "concluida").sort((a, b) => (a.due_date + (a.due_time || "")).localeCompare(b.due_date + (b.due_time || "")));
+    const done = d.activities.filter((a) => a.status === "concluida").sort((a, b) => b.due_date.localeCompare(a.due_date));
+    const list = st.actFilter === "concluidas" ? done : open;
+    const seg = (k, l) => `<button type="button" data-act-filter="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.actFilter === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}</button>`;
+    const rows = list.length
+      ? list.map((a) => `
+        <li class="flex items-start gap-3 px-3 py-2.5 border-t border-slate-100 first:border-t-0 hover:bg-slate-50">
+          <input type="checkbox" data-act-toggle="${a.id}" class="mt-1" ${a.status === "concluida" ? "checked" : ""} title="${a.status === "concluida" ? "Reabrir" : "Marcar como concluída"}" />
+          <button type="button" data-act-edit="${a.id}" class="flex-1 min-w-0 text-left">
+            <p class="text-sm ${a.status === "concluida" ? "line-through text-brand-slate" : "text-brand-navy"}">${actBadge(a.kind)} ${esc(a.title)}</p>
+            <p class="text-xs text-brand-slate">${a.location ? esc(a.location) + " · " : ""}${a.status === "em_andamento" ? "Em andamento" : ""}${a.notes ? ` ${esc(clip(a.notes, 120))}` : ""}</p>
+          </button>
+          <div class="text-right text-xs whitespace-nowrap">
+            <p class="${a.status === "concluida" ? "text-brand-slate" : dueClass(a.due_date)}">${esc(dueText(a))}</p>
+            <p class="text-brand-slate">${esc(personName(a.responsible_id) || "Sem responsável")}</p>
+          </div>
+        </li>`).join("")
+      : `<li class="px-3 py-6 text-sm text-brand-slate text-center">${st.actFilter === "concluidas" ? "Nenhuma atividade concluída." : "Nenhuma atividade em aberto. Use + Adicionar para criar um prazo, audiência, tarefa ou evento."}</li>`;
+    return `
+      <div class="flex flex-wrap items-center gap-2 mb-3">
+        ${seg("abertas", `Em aberto (${open.length})`)}${seg("concluidas", `Concluídas (${done.length})`)}
+        <span class="ml-auto flex flex-wrap gap-2">
+          <button type="button" data-act-add="prazo" class="btn-primary">Prazo</button>
+          <button type="button" data-act-add="audiencia" class="text-sm underline text-brand-navy">Audiência</button>
+          <button type="button" data-act-add="tarefa" class="text-sm underline text-brand-navy">Tarefa</button>
+          <button type="button" data-act-add="evento" class="text-sm underline text-brand-navy">Evento</button>
+        </span>
+      </div>
+      <div class="card !p-0"><ul>${rows}</ul></div>`;
+  }
+
+  function timesheetHtml(d) {
+    const me = currentUser?.id;
+    const total = d.timesheets.reduce((s, x) => s + x.minutes, 0);
+    const byPerson = new Map();
+    for (const x of d.timesheets) byPerson.set(x.user_id, (byPerson.get(x.user_id) || 0) + x.minutes);
+    const sugg = [...new Set([...TS_SUGGESTIONS, ...d.timesheets.map((x) => x.kind).filter(Boolean)])];
+    const respOpts = st.people.map((p) => `<option value="${esc(p.id)}" ${p.id === me ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
+    const form = `
+      <div class="card mb-4">
+        <datalist id="dl-ts-kinds">${sugg.map((k) => `<option value="${esc(k)}"></option>`).join("")}</datalist>
+        <div class="grid sm:grid-cols-[150px_120px_1fr_1fr] gap-3">
+          <label class="text-xs text-brand-slate">Data<input id="ts-date" type="date" value="${esc(todayISO())}" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Duração<input id="ts-dur" type="text" placeholder="1:30" maxlength="8" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Tipo<input id="ts-kind" type="text" list="dl-ts-kinds" maxlength="80" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Responsável<select id="ts-user" class="${INPUT} mt-1">${respOpts}</select></label>
+          <label class="text-xs text-brand-slate sm:col-span-4">Descrição do serviço<input id="ts-desc" type="text" maxlength="1000" class="${INPUT} mt-1" /></label>
+        </div>
+        <p class="text-xs text-brand-slate mt-2">Duração em horas e minutos: 1:30, 1h30, 2h ou 45min.</p>
+        <p id="ts-error" class="mt-2 text-sm text-rose-700 hidden"></p>
+        <div class="mt-3"><button type="button" data-proc="ts-add" class="btn-primary">Lançar horas</button></div>
+      </div>`;
+    const rows = d.timesheets.length
+      ? d.timesheets.map((x) => `
+        <tr class="border-t border-slate-100">
+          <td class="px-3 py-2 text-sm whitespace-nowrap">${esc(formatDateBR(x.work_date))}</td>
+          <td class="px-3 py-2 text-sm">${esc(personName(x.user_id) || "—")}</td>
+          <td class="px-3 py-2 text-sm">${esc(x.kind || "—")}</td>
+          <td class="px-3 py-2 text-sm">${esc(x.description)}</td>
+          <td class="px-3 py-2 text-sm whitespace-nowrap font-medium">${esc(fmtMin(x.minutes))}</td>
+          <td class="px-3 py-2 text-sm text-right">${canTouch(x.created_by) ? `<button type="button" data-ts-del="${x.id}" class="text-xs underline text-brand-slate">Apagar</button>` : ""}</td>
+        </tr>`).join("")
+      : `<tr><td colspan="6" class="px-3 py-6 text-sm text-brand-slate text-center">Nenhuma hora lançada neste ${d.process.kind === "caso" ? "caso" : "processo"}.</td></tr>`;
+    const people = [...byPerson.entries()].map(([id, m]) => `${esc(personName(id) || "—")}: ${esc(fmtMin(m))}`).join(" · ");
+    return `
+      ${form}
+      <div class="card !p-0 overflow-x-auto">
+        <table class="w-full min-w-[640px]">
+          <thead><tr class="text-left text-xs font-medium text-brand-slate"><th class="px-3 py-2">Data</th><th class="px-3 py-2">Responsável</th><th class="px-3 py-2">Tipo</th><th class="px-3 py-2">Descrição</th><th class="px-3 py-2">Duração</th><th class="px-3 py-2"></th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <p class="mt-3 text-sm text-brand-slate">Total: <span class="font-medium text-brand-navy">${esc(fmtMin(total))}</span>${people ? ` · ${people}` : ""}</p>`;
   }
 
   function historyHtml(d) {
     const form = `
       <div class="card mb-4">
         <div class="grid sm:grid-cols-[160px_160px_1fr] gap-3">
-          <label class="text-xs text-brand-slate">Data<input id="proc-h-date" type="date" value="${esc(toISODate(new Date()))}" class="${INPUT} mt-1" /></label>
+          <label class="text-xs text-brand-slate">Data<input id="proc-h-date" type="date" value="${esc(todayISO())}" class="${INPUT} mt-1" /></label>
           <label class="text-xs text-brand-slate">Tipo<select id="proc-h-kind" class="${INPUT} mt-1"><option value="andamento">Andamento</option><option value="nota">Anotação da equipe</option></select></label>
           <label class="text-xs text-brand-slate">Texto<textarea id="proc-h-body" rows="2" maxlength="10000" class="${INPUT} mt-1"></textarea></label>
         </div>
@@ -422,12 +697,89 @@
       ? d.history.map((h) => {
           const mine = h.created_by === currentUser?.id || isAdmin();
           return `<li class="border-t border-slate-100 py-3 first:border-t-0">
-            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${h.kind === "nota" ? "Anotação" : "Andamento"}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}
+            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}
               ${mine ? `<button type="button" data-proc-del-h="${h.id}" class="ml-2 underline">Apagar</button>` : ""}</p>
             <p class="text-sm text-brand-navy whitespace-pre-wrap">${esc(h.body)}</p></li>`;
         }).join("")
-      : `<li class="text-sm text-brand-slate">Nenhum lançamento no histórico.</li>`;
+      : `<li class="text-sm text-brand-slate">Nenhum lançamento no histórico. O histórico guarda andamentos e anotações; prazos, tarefas e audiências ficam em Atividades.</li>`;
     return form + `<div class="card"><ul>${items}</ul></div>`;
+  }
+
+  // --------------------------------------------------------------------------
+  // Atividade: formulário (criar / editar)
+  // --------------------------------------------------------------------------
+
+  function openActForm(id, kind) {
+    if (id == null) {
+      st.amodal = { id: null, draft: { kind: kind || "tarefa", title: "", due_date: todayISO(), due_time: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "" }, error: null };
+    } else {
+      const a = st.detail.activities.find((x) => x.id === id);
+      if (!a) return;
+      st.amodal = { id, draft: { ...a, due_time: a.due_time ? String(a.due_time).slice(0, 5) : "", participants: a.participants || [] }, created_by: a.created_by, error: null };
+    }
+    renderActModal();
+  }
+
+  function actModalHtml() {
+    const m = st.amodal;
+    const d = m.draft;
+    const k = ACT_KINDS[d.kind] || ACT_KINDS.tarefa;
+    const fld = (label, inner, cls = "") => `<label class="text-xs text-brand-slate block ${cls}">${label}${inner}</label>`;
+    const respOpts = `<option value=""></option>` + st.people.map((p) => `<option value="${esc(p.id)}" ${d.responsible_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
+    const parts = st.people.map((p) => `<label class="flex items-center gap-2 text-sm text-brand-navy"><input type="checkbox" data-af-part="${esc(p.id)}" ${d.participants.includes(p.id) ? "checked" : ""} />${esc(p.full_name || "—")}</label>`).join("");
+    const extra = d.kind === "prazo" ? "hidden" : "";
+    return `
+      <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="amodal-backdrop">
+        <div class="card w-full max-w-xl mt-6" role="dialog" aria-modal="true">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.id == null ? "Adicionar" : "Editar"} <span id="af-heading">${esc(k.label.toLowerCase())}</span></h3>
+          <div class="grid sm:grid-cols-2 gap-3">
+            ${fld("Tipo", `<select id="af-kind" class="${INPUT} mt-1">${Object.entries(ACT_KINDS).map(([key, v]) => `<option value="${key}" ${d.kind === key ? "selected" : ""}>${v.label}</option>`).join("")}</select>`)}
+            ${fld(m.id == null ? "Situação" : "Situação", `<select id="af-status" class="${INPUT} mt-1">${Object.entries(ACT_STATUS).map(([key, l]) => `<option value="${key}" ${d.status === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
+            ${fld("Título", `<input id="af-title" type="text" maxlength="300" value="${esc(d.title)}" placeholder="Ex.: Decisão — prazo para recurso" class="${INPUT} mt-1" />`, "sm:col-span-2")}
+            ${fld("Data", `<input id="af-date" type="date" value="${esc(d.due_date || "")}" class="${INPUT} mt-1" />`)}
+            <div data-af-extra class="${extra}">${fld("Hora (opcional)", `<input id="af-time" type="time" value="${esc(d.due_time || "")}" class="${INPUT} mt-1" />`)}</div>
+            ${fld("Alerta (dias antes)", `<input id="af-alert" type="number" min="0" max="365" value="${esc(d.alert_days || 0)}" class="${INPUT} mt-1" />`)}
+            ${fld("Responsável", `<select id="af-resp" class="${INPUT} mt-1">${respOpts}</select>`)}
+            <div data-af-extra class="sm:col-span-2 ${extra}">${fld("Local ou link (opcional)", `<input id="af-loc" type="text" maxlength="300" value="${esc(d.location || "")}" class="${INPUT} mt-1" />`)}</div>
+            <details class="sm:col-span-2"><summary class="text-xs text-brand-slate cursor-pointer select-none">Envolver mais pessoas${d.participants.length ? ` (${d.participants.length})` : ""}</summary><div class="grid sm:grid-cols-2 gap-1 mt-2">${parts}</div></details>
+            ${fld("Observações", `<textarea id="af-notes" rows="3" maxlength="5000" class="${INPUT} mt-1">${esc(d.notes || "")}</textarea>`, "sm:col-span-2")}
+          </div>
+          <p id="af-error" class="mt-3 text-sm text-rose-700 ${m.error ? "" : "hidden"}">${esc(m.error || "")}</p>
+          <div class="mt-5 flex flex-wrap items-center gap-3">
+            <button type="button" data-proc="act-save" class="btn-primary">Salvar</button>
+            <button type="button" data-proc="act-cancel" class="text-sm text-brand-slate underline">Cancelar</button>
+            ${m.id != null && canTouch(m.created_by) ? `<button type="button" data-proc="act-delete" class="text-sm text-rose-700 underline sm:ml-auto">${m.confirmDelete ? "Confirmar: apagar esta atividade" : "Apagar"}</button>` : ""}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderActModal() {
+    const host = $("proc-amodal");
+    if (!host) return;
+    host.innerHTML = st.amodal ? actModalHtml() : "";
+    if (st.amodal) $("af-title")?.focus();
+  }
+
+  function readActForm() {
+    const v = (id) => ($(id)?.value ?? "").trim();
+    const nul = (s) => (s === "" ? null : s);
+    const kind = v("af-kind") || "tarefa";
+    const title = v("af-title");
+    if (!title) return { error: "Informe o título." };
+    if (!v("af-date")) return { error: "Informe a data." };
+    const resp = v("af-resp") || null;
+    const participants = [...document.querySelectorAll("[data-af-part]")].filter((c) => c.checked).map((c) => c.dataset.afPart).filter((id) => id !== resp);
+    const alert = Math.max(0, Math.min(365, parseInt(v("af-alert"), 10) || 0));
+    return {
+      row: {
+        kind, title, due_date: v("af-date"),
+        due_time: kind === "prazo" ? null : nul(v("af-time")),
+        location: kind === "prazo" ? null : nul(v("af-loc")),
+        alert_days: alert, status: v("af-status") || "a_fazer",
+        responsible_id: resp, participants, notes: nul(v("af-notes")),
+      },
+    };
   }
 
   // --------------------------------------------------------------------------
@@ -686,6 +1038,147 @@
   }
 
   // --------------------------------------------------------------------------
+  // Atividades e horas
+  // --------------------------------------------------------------------------
+
+  async function refreshDetail() {
+    await Promise.all([loadDetail(st.openId), loadOpenActs()]);
+    render();
+  }
+
+  function setActError(text) {
+    if (st.amodal) st.amodal.error = text;
+    const el = $("af-error");
+    if (el) {
+      el.textContent = text || "";
+      el.classList.toggle("hidden", !text);
+    }
+  }
+
+  // Concluir uma atividade deixa um registro no histórico, como no Astrea.
+  async function logCompletion(a) {
+    const label = (ACT_KINDS[a.kind] || ACT_KINDS.tarefa).done;
+    const { error } = await db.from("process_history").insert({
+      process_id: st.openId,
+      occurred_on: todayISO(),
+      kind: "atividade",
+      body: `${label} (${personName(currentUser?.id) || "—"}) | ${a.title}`,
+    });
+    if (error) throw error;
+  }
+
+  async function saveActivity() {
+    const m = st.amodal;
+    const r = readActForm();
+    if (r.error) return setActError(r.error);
+    const btn = document.querySelector('[data-proc="act-save"]');
+    if (btn) btn.disabled = true;
+    try {
+      const row = r.row;
+      const prev = m.id == null ? null : st.detail.activities.find((x) => x.id === m.id);
+      const wasDone = prev?.status === "concluida";
+      if (row.status === "concluida") {
+        row.completed_at = wasDone ? prev.completed_at : new Date().toISOString();
+        row.completed_by = wasDone ? prev.completed_by : currentUser?.id || null;
+      } else {
+        row.completed_at = null;
+        row.completed_by = null;
+      }
+      if (m.id == null) {
+        const { error } = await db.from("process_activities").insert({ ...row, process_id: st.openId });
+        if (error) throw error;
+      } else {
+        const { error } = await db.from("process_activities").update(row).eq("id", m.id);
+        if (error) throw error;
+      }
+      if (row.status === "concluida" && !wasDone) await logCompletion(row);
+      st.amodal = null;
+      renderActModal();
+      await refreshDetail();
+      flash("Atividade salva.");
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      setActError("Não foi possível salvar: " + (e.message || e));
+    }
+  }
+
+  async function toggleActivity(id) {
+    const a = st.detail.activities.find((x) => x.id === id);
+    if (!a) return;
+    const done = a.status !== "concluida";
+    const patch = done
+      ? { status: "concluida", completed_at: new Date().toISOString(), completed_by: currentUser?.id || null }
+      : { status: "a_fazer", completed_at: null, completed_by: null };
+    try {
+      const { error } = await db.from("process_activities").update(patch).eq("id", id);
+      if (error) throw error;
+      if (done) await logCompletion(a);
+      await refreshDetail();
+    } catch (e) {
+      flash("Não foi possível atualizar a atividade: " + (e.message || e), "error");
+      render();
+    }
+  }
+
+  async function deleteActivity() {
+    const m = st.amodal;
+    if (!m.confirmDelete) {
+      m.confirmDelete = true;
+      const b = document.querySelector('[data-proc="act-delete"]');
+      if (b) b.textContent = "Confirmar: apagar esta atividade";
+      return;
+    }
+    try {
+      const { error } = await db.from("process_activities").delete().eq("id", m.id);
+      if (error) throw error;
+      st.amodal = null;
+      renderActModal();
+      await refreshDetail();
+      flash("Atividade apagada.");
+    } catch (e) {
+      setActError("Não foi possível apagar: " + (e.message || e));
+    }
+  }
+
+  async function addTimesheet() {
+    const v = (id) => ($(id)?.value ?? "").trim();
+    const err = (t) => {
+      const el = $("ts-error");
+      if (el) {
+        el.textContent = t;
+        el.classList.toggle("hidden", !t);
+      }
+    };
+    const minutes = parseDuration(v("ts-dur"));
+    if (!minutes || minutes < 1 || minutes > 1440) return err("Informe a duração, por exemplo 1:30, 1h30 ou 45min (no máximo 24h).");
+    if (!v("ts-date")) return err("Informe a data.");
+    if (!v("ts-desc")) return err("Descreva o serviço feito.");
+    err("");
+    try {
+      const { error } = await db.from("process_timesheets").insert({
+        process_id: st.openId,
+        work_date: v("ts-date"),
+        minutes,
+        kind: v("ts-kind") || null,
+        description: v("ts-desc"),
+        user_id: v("ts-user") || currentUser?.id || null,
+      });
+      if (error) throw error;
+      await refreshDetail();
+      flash("Horas lançadas.");
+    } catch (e) {
+      err("Não foi possível lançar: " + (e.message || e));
+    }
+  }
+
+  async function deleteTimesheet(id) {
+    if (!confirm("Apagar este lançamento de horas?")) return;
+    const { error } = await db.from("process_timesheets").delete().eq("id", id);
+    if (error) return flash("Não foi possível apagar: " + error.message, "error");
+    await refreshDetail();
+  }
+
+  // --------------------------------------------------------------------------
   // Histórico
   // --------------------------------------------------------------------------
 
@@ -801,6 +1294,7 @@
         const b = e.target.closest(".back-link");
         if (!b || !panel.contains(b)) return;
         if (st.modal) { st.modal = null; renderModal(); }
+        if (st.amodal) { st.amodal = null; renderActModal(); }
         if (st.view !== "list" || st.back.length) {
           e.preventDefault();
           e.stopPropagation();
@@ -816,6 +1310,12 @@
       }
     });
     root.addEventListener("change", (e) => {
+      if (e.target.id === "af-kind") {
+        const k = ACT_KINDS[e.target.value] || ACT_KINDS.tarefa;
+        const h = $("af-heading");
+        if (h) h.textContent = k.label.toLowerCase();
+        document.querySelectorAll("[data-af-extra]").forEach((x) => x.classList.toggle("hidden", e.target.value === "prazo"));
+      }
       if (e.target.id === "proc-fstatus") { st.fStatus = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-fkind") { st.fKind = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-ffolder") { st.fFolder = e.target.value; st.page = 0; render(); }
@@ -823,6 +1323,18 @@
     });
     root.addEventListener("click", (e) => {
       const t = e.target;
+      const vw = t.closest("[data-proc-view]");
+      if (vw) { st.listView = vw.dataset.procView; st.page = 0; return void render(); }
+      const af = t.closest("[data-act-filter]");
+      if (af) { st.actFilter = af.dataset.actFilter; return void render(); }
+      const tg = t.closest("[data-act-toggle]");
+      if (tg) return void toggleActivity(Number(tg.dataset.actToggle));
+      const ae = t.closest("[data-act-edit]");
+      if (ae) return openActForm(Number(ae.dataset.actEdit));
+      const aa = t.closest("[data-act-add]");
+      if (aa) { aa.closest("details")?.removeAttribute("open"); return openActForm(null, aa.dataset.actAdd); }
+      const tsd = t.closest("[data-ts-del]");
+      if (tsd) return void deleteTimesheet(Number(tsd.dataset.tsDel));
       const fol = t.closest("[data-proc-folder]");
       if (fol) return void openFolder(fol.dataset.procFolder);
       const row = t.closest("[data-proc-open]");
@@ -856,6 +1368,13 @@
           return renderModal();
         }
         case "add-history": return void addHistory();
+        case "act-save": return void saveActivity();
+        case "act-cancel": st.amodal = null; return renderActModal();
+        case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
+        case "act-delete": return void deleteActivity();
+        case "ts-add": return void addTimesheet();
+        case "add-hist-menu": st.tab = "historico"; render(); return void $("proc-h-body")?.focus();
+        case "add-ts-menu": st.tab = "timesheet"; render(); return void $("ts-dur")?.focus();
         case "go-back": case "back-list": return void goBack();
         case "new-in-folder": return openForm(null, st.folders.find((x) => String(x.id) === st.folderId));
         case "prev": st.page = Math.max(0, st.page - 1); return render();
@@ -888,7 +1407,7 @@
     const root = $("proc-root");
     if (!root) return;
     if (!st.wired) {
-      root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div>`;
+      root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div><div id="proc-amodal"></div>`;
       wire(root);
       st.wired = true;
     }

@@ -170,3 +170,7 @@ h1, h2, h3, .font-heading {
   position: sticky; top: 0; z-index: 60; background: #b45309; color: #fff;
   text-align: center; font-size: 0.8rem; font-weight: 600; padding: 0.35rem 0.5rem; letter-spacing: 0.02em;
 }
+
+/* menu "Adicionar" dos processos: sem a setinha padrão do navegador */
+details[data-proc-menu] > summary { list-style: none; }
+details[data-proc-menu] > summary::-webkit-details-marker { display: none; }
