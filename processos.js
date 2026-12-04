@@ -299,24 +299,27 @@
   const TS_SUGGESTIONS = ["Petição", "Análise do processo", "Pesquisa", "Reunião com o cliente", "Audiência", "Diligência", "Contato com a parte contrária", "Estudo / parecer", "Outros"];
 
   // Tipos de lançamento (com valor por hora) e metas diárias de horas, vindos do banco.
-  const tsRef = { types: [], goals: { advogado: 360, estagiario: 270 }, loaded: false };
+  const tsRef = { types: [], goals: { advogado: 360, estagiario: 270 }, exempt: new Set(), loaded: false };
   const TS_STATUS = { lancado: "Lançado", faturado: "Faturado", faturado_recebido: "Faturado e recebido" };
   async function tsEnsureRef() {
     if (tsRef.loaded) return;
-    const [t, g] = await Promise.all([
+    const [t, g, x] = await Promise.all([
       db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position").order("position"),
       db.from("timesheet_goals").select("role,daily_minutes"),
+      db.from("timesheet_exempt").select("user_id"),
     ]);
     if (!t.error) tsRef.types = t.data || [];
     if (!g.error) for (const r of g.data || []) tsRef.goals[r.role] = r.daily_minutes;
-    tsRef.loaded = !t.error && !g.error;
+    if (!x.error) tsRef.exempt = new Set((x.data || []).map((r) => r.user_id));
+    tsRef.loaded = !t.error && !g.error && !x.error;
   }
   const tsType = (id) => tsRef.types.find((x) => x.id === id);
   const TS_CHIP = "inline-block text-[11px] font-medium border rounded px-1.5 py-0.5 whitespace-nowrap";
   const TS_STATUS_CLS = { lancado: "border-slate-200 bg-slate-50 text-slate-700", faturado: "border-amber-200 bg-amber-50 text-amber-800", faturado_recebido: "border-emerald-200 bg-emerald-50 text-emerald-700" };
   const tsTypeChip = (id) => (tsType(id) ? `<span class="${TS_CHIP} border-sky-200 bg-sky-50 text-sky-800">${esc(tsType(id).name)}</span>` : "—");
   const tsStatusChip = (s) => `<span class="${TS_CHIP} ${TS_STATUS_CLS[s] || TS_STATUS_CLS.lancado}">${esc(TS_STATUS[s] || "Lançado")}</span>`;
-  const tsGoalFor = (isIntern) => Number((isIntern ? tsRef.goals.estagiario : tsRef.goals.advogado) || 0);
+  // Quem está na lista de isentos (sócios, controladoria) não tem meta diária.
+  const tsGoalFor = (isIntern, userId) => (userId && tsRef.exempt.has(userId) ? 0 : Number((isIntern ? tsRef.goals.estagiario : tsRef.goals.advogado) || 0));
 
   const todayISO = () => toISODate(new Date());
   // Em cada dia, o prazo vem primeiro; depois as demais por horário.
@@ -1723,7 +1726,7 @@
 
   // Texto do cartão de horas: quanto já foi lançado hoje em relação à meta diária (só em dia útil).
   function mdGoalText() {
-    const goal = tsGoalFor(!!currentProfile?.is_intern);
+    const goal = tsGoalFor(!!currentProfile?.is_intern, currentUser?.id);
     const dow = new Date().getDay();
     if (!goal || dow === 0 || dow === 6) return "lançadas no timesheet";
     const t = md.todayMin || 0;
@@ -2226,7 +2229,7 @@
     const pid = tsv.who === "me" ? currentUser?.id : tsv.who;
     if (!pid || pid === "all") return null;
     const person = tsv.people.find((p) => p.id === pid) || (pid === currentUser?.id ? currentProfile : null);
-    const goal = tsGoalFor(!!person?.is_intern);
+    const goal = tsGoalFor(!!person?.is_intern, pid);
     if (!goal) return null;
     const perDay = new Map();
     for (const r of tsv.rows) perDay.set(r.work_date, (perDay.get(r.work_date) || 0) + r.minutes);

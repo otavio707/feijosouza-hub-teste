@@ -59,7 +59,7 @@
   const rep = {
     tab: "horas", from: m0, to: m1, who: "all", client: "", type: "", status: "", group: "client", cross: "", metric: "hours", shown: 100,
     lang: "pt", incDetails: true, incValues: true,
-    people: [], types: [], goals: { advogado: 360, estagiario: 270 }, refLoaded: false,
+    people: [], types: [], goals: { advogado: 360, estagiario: 270 }, exempt: new Set(), refLoaded: false,
     rows: [], procs: new Map(), holidays: new Set(), vacs: [], acts: [], loaded: false, loading: false, token: 0, wired: false, preview: null, err: "",
   };
 
@@ -77,16 +77,18 @@
 
   async function loadRef() {
     if (rep.refLoaded) return;
-    const [people, types, goals] = await Promise.all([
+    const [people, types, goals, exempt] = await Promise.all([
       sb.from("profiles").select("id,full_name,is_intern,left_at").order("full_name"),
       db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position").order("position"),
       db.from("timesheet_goals").select("role,daily_minutes"),
+      db.from("timesheet_exempt").select("user_id"),
     ]);
     if (people.error) throw people.error;
     if (types.error) throw types.error;
     rep.people = people.data || [];
     rep.types = types.data || [];
     for (const g of goals.data || []) rep.goals[g.role] = g.daily_minutes;
+    rep.exempt = new Set((exempt.data || []).map((r) => r.user_id));
     rep.refLoaded = true;
   }
 
@@ -254,7 +256,7 @@
       const min = hrs.reduce((n, x) => n + x.minutes, 0);
       const bill = hrs.reduce((n, x) => n + (typeOf(x.type_id)?.billable ? x.minutes : 0), 0);
       let days = [], met = 0, goal = 0;
-      if (r.person) {
+      if (r.person && !rep.exempt.has(r.id)) {
         goal = Number((r.person.is_intern ? rep.goals.estagiario : rep.goals.advogado) || 0);
         days = validDays(r.person, rep.from, rep.to);
         const perDay = new Map();
@@ -262,7 +264,7 @@
         met = days.filter((d) => (perDay.get(d) || 0) >= goal).length;
       }
       if (!r.id && !done.length && !open.length) continue; // linha "sem responsável" só se houver atividade
-      out.push({ ...r, min, bill, goal, days: days.length, met, avg: days.length ? min / days.length : 0, done: done.length, onTime, late: done.length - onTime, overdue, open: open.length });
+      out.push({ ...r, noGoal: !!r.person && rep.exempt.has(r.id), min, bill, goal, days: days.length, met, avg: days.length ? min / days.length : 0, done: done.length, onTime, late: done.length - onTime, overdue, open: open.length });
     }
     return out.sort((a, b) => (a.id === null) - (b.id === null) || b.min - a.min);
   }
@@ -368,9 +370,9 @@
     const body = data.map((r) => `<tr class="border-t border-slate-100">
       <td class="py-2 pr-3 text-brand-navy font-medium">${esc(r.name || l.noPerson)}</td>
       <td class="py-2 pr-3 text-right whitespace-nowrap">${esc(fmtMin(r.min))}</td>
-      <td class="py-2 pr-3 text-right whitespace-nowrap text-brand-slate">${r.id ? `${r.met} de ${r.days}` : "—"}</td>
-      <td class="py-2 pr-3 text-right text-brand-slate">${r.id ? pct(r.met, r.days) : "—"}</td>
-      <td class="py-2 pr-3 text-right whitespace-nowrap text-brand-slate">${r.id ? esc(fmtMin(r.avg)) : "—"}</td>
+      <td class="py-2 pr-3 text-right whitespace-nowrap text-brand-slate">${r.noGoal ? "isento(a)" : r.id ? `${r.met} de ${r.days}` : "—"}</td>
+      <td class="py-2 pr-3 text-right text-brand-slate">${r.id && !r.noGoal ? pct(r.met, r.days) : "—"}</td>
+      <td class="py-2 pr-3 text-right whitespace-nowrap text-brand-slate">${r.id && !r.noGoal ? esc(fmtMin(r.avg)) : "—"}</td>
       <td class="py-2 pr-3 text-right text-brand-slate">${r.min ? pct(r.bill, r.min) : "—"}</td>
       <td class="py-2 pr-3 text-right">${r.done}</td>
       <td class="py-2 pr-3 text-right text-brand-slate">${r.onTime}</td>
@@ -378,7 +380,7 @@
       <td class="py-2 pr-3 text-right ${r.overdue ? "text-rose-700 font-medium" : "text-brand-slate"}">${r.overdue}</td>
       <td class="py-2 text-right text-brand-slate">${r.open}</td></tr>`).join("");
     return `<div class="card overflow-x-auto"><table class="w-full min-w-[820px] text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Pessoa</th><th class="pb-2 pr-3 text-right">Horas</th><th class="pb-2 pr-3 text-right">Meta batida</th><th class="pb-2 pr-3 text-right">%</th><th class="pb-2 pr-3 text-right">Média/dia útil</th><th class="pb-2 pr-3 text-right">% cobrável</th><th class="pb-2 pr-3 text-right">Concluídas</th><th class="pb-2 pr-3 text-right">No prazo</th><th class="pb-2 pr-3 text-right">Fora do prazo</th><th class="pb-2 pr-3 text-right">Atrasadas hoje</th><th class="pb-2 text-right">Em aberto</th></tr></thead><tbody>${body}</tbody></table></div>
-      <p class="text-xs text-brand-slate mt-2">Meta batida: dias úteis já fechados em que a pessoa lançou ao menos a meta diária (6h advogado, 4h30 estagiário), descontados fins de semana, feriados, férias aprovadas e dias após a saída. Todas as horas contam, inclusive as não cobráveis. Atividades contadas pelo responsável; “No prazo” é concluída até a data de vencimento. “Atrasadas hoje” e “Em aberto” mostram a situação de hoje, independentemente do período.</p>`
+      <p class="text-xs text-brand-slate mt-2">Meta batida: dias úteis já fechados em que a pessoa lançou ao menos a meta diária (6h advogado, 4h30 estagiário), descontados fins de semana, feriados, férias aprovadas e dias após a saída. Pessoas isentas da meta aparecem como “isento(a)”. Todas as horas contam, inclusive as não cobráveis. Atividades contadas pelo responsável; “No prazo” é concluída até a data de vencimento. “Atrasadas hoje” e “Em aberto” mostram a situação de hoje, independentemente do período.</p>`
       + exportBar("prod");
   }
 
@@ -442,7 +444,7 @@
     const pct = (a, b) => (b ? Math.round((a / b) * 100) + "%" : "—");
     return `<div class="rp-head"><div><p class="rp-firm">${t.firm}</p><h1>${t.prodTitle}</h1></div><p class="rp-meta">${t.period}: ${esc(periodText(lang))}<br>${t.generated}: ${esc(fmtDate(today(), lang))}</p></div>
       <table class="rp-table"><thead><tr><th>${t.person}</th><th class="r">${t.hours}</th><th class="r">${t.goalDays}</th><th class="r">%</th><th class="r">${t.avg}</th><th class="r">${t.billablePct}</th><th class="r">${t.done}</th><th class="r">${t.onTime}</th><th class="r">${t.late}</th><th class="r">${t.overdue}</th><th class="r">${t.open}</th></tr></thead><tbody>
-      ${data.map((r) => `<tr><td>${esc(r.name || t.noPerson)}</td><td class="r">${esc(fmtMin(r.min, lang))}</td><td class="r">${r.id ? `${r.met}/${r.days}` : "—"}</td><td class="r">${r.id ? pct(r.met, r.days) : "—"}</td><td class="r">${r.id ? esc(fmtMin(r.avg, lang)) : "—"}</td><td class="r">${r.min ? pct(r.bill, r.min) : "—"}</td><td class="r">${r.done}</td><td class="r">${r.onTime}</td><td class="r">${r.late}</td><td class="r">${r.overdue}</td><td class="r">${r.open}</td></tr>`).join("")}</tbody></table>
+      ${data.map((r) => `<tr><td>${esc(r.name || t.noPerson)}</td><td class="r">${esc(fmtMin(r.min, lang))}</td><td class="r">${r.noGoal ? (lang === "en" ? "exempt" : "isento(a)") : r.id ? `${r.met}/${r.days}` : "—"}</td><td class="r">${r.id && !r.noGoal ? pct(r.met, r.days) : "—"}</td><td class="r">${r.id && !r.noGoal ? esc(fmtMin(r.avg, lang)) : "—"}</td><td class="r">${r.min ? pct(r.bill, r.min) : "—"}</td><td class="r">${r.done}</td><td class="r">${r.onTime}</td><td class="r">${r.late}</td><td class="r">${r.overdue}</td><td class="r">${r.open}</td></tr>`).join("")}</tbody></table>
       <p class="rp-foot">${t.prodNote}</p>`;
   }
 
