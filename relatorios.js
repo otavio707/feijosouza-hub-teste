@@ -58,7 +58,7 @@
   const [m0, m1] = monthRange(0);
   const rep = {
     tab: "horas", from: m0, to: m1, who: "all", client: "", type: "", status: "", group: "client", cross: "", metric: "hours", shown: 100,
-    lang: "pt", incDetails: true, incValues: true,
+    lang: "pt", incDetails: true, incValues: true, incPerson: true,
     people: [], types: [], goals: { advogado: 360, estagiario: 270 }, exempt: new Set(), refLoaded: false,
     rows: [], procs: new Map(), holidays: new Set(), vacs: [], acts: [], loaded: false, loading: false, token: 0, wired: false, preview: null, err: "",
   };
@@ -294,6 +294,7 @@
     return `<div class="card mt-4 flex flex-wrap items-end gap-3">
       <label class="text-xs text-brand-slate">Idioma do PDF<select id="rel-lang" class="${INPUT} mt-1"><option value="pt" ${rep.lang === "pt" ? "selected" : ""}>Português</option><option value="en" ${rep.lang === "en" ? "selected" : ""}>English</option></select></label>
       ${kind === "horas" ? `<label class="flex items-center gap-2 text-sm text-brand-slate pb-2"><input id="rel-incdet" type="checkbox" ${rep.incDetails ? "checked" : ""} /> Incluir lançamentos</label>` : ""}
+      ${kind === "horas" && isAdmin() ? `<label class="flex items-center gap-2 text-sm text-brand-slate pb-2" title="Desmarque para tirar o nome de quem lançou: o PDF mostra só data, cliente, processo, descrição, tipo e tempo."><input id="rel-incperson" type="checkbox" ${rep.incPerson ? "checked" : ""} /> Incluir nome dos advogados</label>` : ""}
       ${kind === "horas" && isAdmin() ? `<label class="flex items-center gap-2 text-sm text-brand-slate pb-2"><input id="rel-incval" type="checkbox" ${rep.incValues ? "checked" : ""} /> Incluir valores</label>` : ""}
       <button type="button" data-rel-export="${kind}" class="btn-primary">Exportar PDF</button>
     </div>`;
@@ -403,20 +404,23 @@
     return `${fmtDate(rep.from, lang)} – ${fmtDate(rep.to, lang)}`;
   }
 
-  function docHoras(lang, incDetails, incValues) {
+  function docHoras(lang, incDetails, incValues, incPerson) {
     const t = T[lang];
     const rows = filtered();
     const showMoney = isAdmin() && incValues;
-    const ag = aggregate(rows, rep.group, rep.cross, lang);
+    // Sem os nomes dos advogados: agrupar ou cruzar por pessoa mostraria os nomes, então o PDF agrupa por cliente.
+    const grp = !incPerson && rep.group === "person" ? "client" : rep.group;
+    const crs = !incPerson && rep.cross === "person" ? "" : rep.cross;
+    const ag = aggregate(rows, grp, crs, lang);
     const tot = ag.total;
-    const gl = { month: t.month, person: t.person, client: t.client, type: t.type, process: t.process, status: t.status }[rep.group];
+    const gl = { month: t.month, person: t.person, client: t.client, type: t.type, process: t.process, status: t.status }[grp];
     const flt = [];
-    if (rep.who !== "all") flt.push(`${t.person}: ${personName(rep.who)}`);
+    if (incPerson && rep.who !== "all") flt.push(`${t.person}: ${personName(rep.who)}`);
     if (rep.client) flt.push(`${t.client}: ${rep.client}`);
     if (rep.type) flt.push(`${t.type}: ${tName(rep.type, lang)}`);
     if (rep.status) flt.push(`${t.status}: ${t.statuses[rep.status]}`);
     let table;
-    if (!rep.cross) {
+    if (!crs) {
       table = `<table class="rp-table"><thead><tr><th>${esc(gl)}</th><th class="r">${t.hours}</th><th class="r">${t.billable}</th><th class="r">${t.nonbill}</th><th class="r">${t.entries}</th><th class="r">${t.share}</th>${showMoney ? `<th class="r">${t.value}</th>` : ""}</tr></thead><tbody>
         ${ag.glist.map(([, g]) => `<tr><td>${esc(g.label)}</td><td class="r">${esc(fmtMin(g.min, lang))}</td><td class="r">${esc(fmtMin(g.bill, lang))}</td><td class="r">${esc(fmtMin(g.min - g.bill, lang))}</td><td class="r">${g.n}</td><td class="r">${tot.min ? Math.round((g.min / tot.min) * 100) : 0}%</td>${showMoney ? `<td class="r">${esc(money(g.amount, lang))}</td>` : ""}</tr>`).join("")}
         <tr class="tot"><td>${t.total}</td><td class="r">${esc(fmtMin(tot.min, lang))}</td><td class="r">${esc(fmtMin(tot.bill, lang))}</td><td class="r">${esc(fmtMin(tot.min - tot.bill, lang))}</td><td class="r">${tot.n}</td><td class="r">100%</td>${showMoney ? `<td class="r">${esc(money(tot.amount, lang))}</td>` : ""}</tr></tbody></table>`;
@@ -428,12 +432,12 @@
         <tr class="tot"><td>${t.total}</td>${cols.map(([, c]) => `<td class="r">${esc(cell(c))}</td>`).join("")}<td class="r">${esc(cell({ min: tot.min, amount: tot.amount }))}</td></tr></tbody></table>`;
     }
     const det = incDetails
-      ? `<h2>${t.details} (${rows.length})</h2><table class="rp-table rp-small"><thead><tr><th>${t.date}</th><th>${t.client}</th><th>${t.process}</th><th>${t.description}</th><th>${t.person}</th><th>${t.type}</th><th class="r">${t.hours}</th>${showMoney ? `<th class="r">${t.value}</th>` : ""}</tr></thead><tbody>
-        ${rows.slice().sort((a, b) => (a.work_date < b.work_date ? -1 : a.work_date > b.work_date ? 1 : a.id - b.id)).map((r) => `<tr><td class="nw">${esc(fmtDate(r.work_date, lang))}</td><td>${esc(clientOf(r) || "—")}</td><td>${esc(r.process_id ? procOf(r) : t.noProc)}</td><td>${r.kind ? `<i>${esc(r.kind)}</i> — ` : ""}${esc(r.description)}</td><td class="nw">${esc(personName(r.user_id))}</td><td>${esc(tName(r.type_id, lang))}</td><td class="r nw">${esc(fmtMin(r.minutes, lang))}</td>${showMoney ? `<td class="r nw">${esc(money(r.amount, lang))}</td>` : ""}</tr>`).join("")}</tbody></table>`
+      ? `<h2>${t.details} (${rows.length})</h2><table class="rp-table rp-small"><thead><tr><th>${t.date}</th><th>${t.client}</th><th>${t.process}</th><th>${t.description}</th>${incPerson ? `<th>${t.person}</th>` : ""}<th>${t.type}</th><th class="r">${t.hours}</th>${showMoney ? `<th class="r">${t.value}</th>` : ""}</tr></thead><tbody>
+        ${rows.slice().sort((a, b) => (a.work_date < b.work_date ? -1 : a.work_date > b.work_date ? 1 : a.id - b.id)).map((r) => `<tr><td class="nw">${esc(fmtDate(r.work_date, lang))}</td><td>${esc(clientOf(r) || "—")}</td><td>${esc(r.process_id ? procOf(r) : t.noProc)}</td><td>${r.kind ? `<i>${esc(r.kind)}</i> — ` : ""}${esc(r.description)}</td>${incPerson ? `<td class="nw">${esc(personName(r.user_id))}</td>` : ""}<td>${esc(tName(r.type_id, lang))}</td><td class="r nw">${esc(fmtMin(r.minutes, lang))}</td>${showMoney ? `<td class="r nw">${esc(money(r.amount, lang))}</td>` : ""}</tr>`).join("")}</tbody></table>`
       : "";
     return `<div class="rp-head"><div><p class="rp-firm">${t.firm}</p><h1>${t.hoursTitle}</h1></div><p class="rp-meta">${t.period}: ${esc(periodText(lang))}<br>${t.generated}: ${esc(fmtDate(today(), lang))}</p></div>
       ${flt.length ? `<p class="rp-filters">${t.filters}: ${esc(flt.join(" · "))}</p>` : ""}
-      <p class="rp-filters">${t.groupedBy}: ${esc(gl)}${rep.cross ? " × " + esc({ month: t.month, person: t.person, client: t.client, type: t.type, process: t.process, status: t.status }[rep.cross]) : ""}</p>
+      <p class="rp-filters">${t.groupedBy}: ${esc(gl)}${crs ? " × " + esc({ month: t.month, person: t.person, client: t.client, type: t.type, process: t.process, status: t.status }[crs]) : ""}</p>
       ${rows.length ? table + det : `<p>${t.noData}</p>`}
       <p class="rp-foot">${t.descNote}</p>`;
   }
@@ -453,7 +457,7 @@
     let host = $("rel-print");
     if (!host) { host = document.createElement("div"); host.id = "rel-print"; document.body.appendChild(host); wirePreview(host); }
     const lang = rep.lang;
-    const doc = kind === "prod" ? docProd(lang) : docHoras(lang, rep.incDetails, rep.incValues);
+    const doc = kind === "prod" ? docProd(lang) : docHoras(lang, rep.incDetails, rep.incValues, rep.incPerson || !isAdmin());
     host.innerHTML = `<div class="rp-bar"><button type="button" data-rp-print="1" class="btn-primary">Imprimir / Salvar como PDF</button><button type="button" data-rp-close="1" class="px-4 py-2 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Fechar</button><span class="text-xs text-brand-slate">Na janela de impressão, escolha “Salvar como PDF”.</span></div><div class="rp-page">${doc}</div>`;
     host.classList.add("is-open");
     document.body.classList.add("rp-open");
@@ -514,6 +518,7 @@
       else if (id === "rel-lang") { rep.lang = v; return; }
       else if (id === "rel-incdet") { rep.incDetails = e.target.checked; return; }
       else if (id === "rel-incval") { rep.incValues = e.target.checked; return; }
+      else if (id === "rel-incperson") { rep.incPerson = e.target.checked; return; }
       else return;
       rep.shown = 100;
       paint();
