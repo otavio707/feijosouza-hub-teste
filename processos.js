@@ -843,6 +843,15 @@
   function wireActModal(host) {
     if (host.dataset.wired) return;
     host.dataset.wired = "1";
+    host.addEventListener("input", (e) => {
+      if (e.target.id !== "cm-text") return;
+      if (st.amodal) st.amodal.cmDraft = e.target.value;
+      cmUpdateSuggest();
+    });
+    host.addEventListener("keydown", (e) => {
+      if (e.target.id === "cm-text" && e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); sendComment(); }
+      else if (e.target.id === "cm-text" && e.key === "Escape" && !$("cm-suggest")?.classList.contains("hidden")) { e.stopPropagation(); $("cm-suggest").classList.add("hidden"); }
+    });
     host.addEventListener("change", (e) => {
       if (e.target.id === "kb-move" && st.amodal?.onMove) return void st.amodal.onMove(e.target.value);
       if (e.target.id === "af-kind") {
@@ -857,6 +866,9 @@
       const act = t.closest("[data-proc]");
       if (!act) return;
       switch (act.dataset.proc) {
+        case "cm-send": return void sendComment();
+        case "cm-pick": return cmPick(act.dataset.id);
+        case "cm-del": return void deleteComment(Number(act.dataset.id));
         case "act-save": return void saveActivity();
         case "act-cancel": st.amodal = null; return renderActModal();
         case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
@@ -885,6 +897,161 @@
       }
     });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.amodal) { st.amodal = null; renderActModal(); } });
+  }
+
+  // ---- Comentários da atividade (com @menção de colegas) ----
+  const fmtWhen = (iso) => new Date(iso).toLocaleString("pt-BR", { dateStyle: "short", timeStyle: "short" });
+  const reEsc = (x) => String(x).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+  function commentBodyHtml(c) {
+    let html = esc(c.body);
+    for (const id of c.mentions || []) {
+      const name = personName(id);
+      if (!name) continue;
+      html = html.replace(new RegExp("@" + reEsc(esc(name)), "gi"), (m0) => `<span class="font-medium bg-sky-50 text-brand-navy rounded px-1">${m0}</span>`);
+    }
+    return html;
+  }
+
+  function commentItemHtml(m, c) {
+    const who = c.author_id ? personName(c.author_id) || "—" : "Alguém";
+    const mine = c.author_id && c.author_id === currentUser?.id;
+    const armed = m.cmDelArm === c.id;
+    return `<div class="flex gap-2">
+      <span class="shrink-0 w-7 h-7 rounded-full bg-slate-200 text-brand-navy text-[11px] font-semibold flex items-center justify-center">${esc(initials(who))}</span>
+      <div class="min-w-0 flex-1">
+        <p class="text-xs text-brand-slate"><b class="text-brand-navy">${esc(who)}</b> · ${esc(fmtWhen(c.created_at))}${mine ? ` · <button type="button" data-proc="cm-del" data-id="${esc(c.id)}" class="underline">${armed ? "Confirmar exclusão" : "Excluir"}</button>` : ""}</p>
+        <p class="text-sm text-brand-navy whitespace-pre-wrap break-words">${commentBodyHtml(c)}</p>
+      </div>
+    </div>`;
+  }
+
+  function commentsListHtml(m) {
+    if (m.comments === undefined || m.comments === null) return `<p class="text-xs text-brand-slate">Carregando comentários…</p>`;
+    if (m.comments === false) return `<p class="text-xs text-brand-slate">Comentários indisponíveis no momento.</p>`;
+    if (!m.comments.length) return `<p class="text-xs text-brand-slate">Nenhum comentário ainda.</p>`;
+    return m.comments.map((c) => commentItemHtml(m, c)).join("");
+  }
+
+  function commentsSectionHtml(m) {
+    if (!m.id) return "";
+    return `<div class="mt-5 border-t border-slate-200 pt-4" id="cm-section">
+      <h4 class="text-sm font-semibold text-brand-navy mb-2">Comentários</h4>
+      <div id="cm-list" class="space-y-3 mb-3">${commentsListHtml(m)}</div>
+      <div class="relative">
+        <textarea id="cm-text" rows="2" maxlength="4000" class="${INPUT}" placeholder="Escreva um comentário. Digite @ para citar um colega.">${esc(m.cmDraft || "")}</textarea>
+        <div id="cm-suggest" class="hidden absolute left-0 right-0 z-10 mt-1 bg-white border border-slate-200 rounded-lg shadow max-h-48 overflow-auto"></div>
+      </div>
+      <div class="mt-2 flex items-center gap-3"><button type="button" data-proc="cm-send" class="btn-primary">Comentar</button><span id="cm-hint" class="text-xs text-brand-slate"></span></div>
+    </div>`;
+  }
+
+  function renderComments() {
+    const m = st.amodal;
+    const el = $("cm-list");
+    if (m && m.view === "detail" && el) el.innerHTML = commentsListHtml(m);
+  }
+
+  async function loadComments(m) {
+    if (!m || !m.id) return;
+    try {
+      const { data, error } = await db.from("activity_comments").select("id,activity_id,author_id,body,mentions,created_at").eq("activity_id", m.id).order("created_at").order("id");
+      if (error) throw error;
+      m.comments = data || [];
+    } catch (e) {
+      console.warn("Comentários:", e);
+      m.comments = false;
+    }
+    if (st.amodal === m) renderComments();
+  }
+
+  function cmHint(text, bad) {
+    const el = $("cm-hint");
+    if (!el) return;
+    el.textContent = text || "";
+    el.className = "text-xs " + (bad ? "text-rose-700" : "text-brand-slate");
+  }
+
+  // Sugestão de colegas ao digitar "@" (busca pelo começo do nome, sem acento).
+  function cmUpdateSuggest() {
+    const ta = $("cm-text"), box = $("cm-suggest");
+    if (!ta || !box) return;
+    const before = ta.value.slice(0, ta.selectionStart);
+    const mm = before.match(/(?:^|\s)@([^\s@]{0,30})$/);
+    if (!mm) { box.classList.add("hidden"); return; }
+    const q = norm(mm[1]);
+    const opts = st.people.filter((p) => p.id !== currentUser?.id && p.full_name && norm(p.full_name).split(/\s+/).some((w) => w.startsWith(q)) ).slice(0, 6);
+    if (!opts.length) { box.classList.add("hidden"); return; }
+    box.innerHTML = opts.map((p) => `<button type="button" data-proc="cm-pick" data-id="${esc(p.id)}" class="block w-full text-left px-3 py-1.5 text-sm text-brand-navy hover:bg-slate-100">${esc(p.full_name)}</button>`).join("");
+    box.classList.remove("hidden");
+  }
+
+  function cmPick(id) {
+    const ta = $("cm-text");
+    const p = st.people.find((x) => x.id === id);
+    if (!ta || !p) return;
+    const pos = ta.selectionStart;
+    const before = ta.value.slice(0, pos).replace(/@[^\s@]{0,30}$/, "@" + p.full_name + " ");
+    ta.value = before + ta.value.slice(pos);
+    ta.focus();
+    ta.setSelectionRange(before.length, before.length);
+    $("cm-suggest")?.classList.add("hidden");
+    if (st.amodal) st.amodal.cmDraft = ta.value;
+  }
+
+  async function sendComment() {
+    const m = st.amodal;
+    const ta = $("cm-text");
+    if (!m || m.view !== "detail" || !m.id || !ta) return;
+    const body = ta.value.trim();
+    if (!body) return cmHint("Escreva algo antes de comentar.", true);
+    const btn = document.querySelector('[data-proc="cm-send"]');
+    if (btn) btn.disabled = true;
+    cmHint("Enviando…");
+    try {
+      const nb = norm(body);
+      const mentions = st.people.filter((p) => p.id !== currentUser?.id && p.full_name && nb.includes("@" + norm(p.full_name))).map((p) => p.id);
+      const { data, error } = await db.from("activity_comments").insert({ activity_id: m.id, body, mentions }).select("id,activity_id,author_id,body,mentions,created_at").single();
+      if (error) throw error;
+      m.comments = [...(Array.isArray(m.comments) ? m.comments : []), data];
+      m.cmDraft = "";
+      ta.value = "";
+      m.cmDelArm = null;
+      renderComments();
+      cmHint(mentions.length ? "Comentário publicado. Avisando por e-mail…" : "Comentário publicado.");
+      if (mentions.length) {
+        try {
+          const { data: r, error: fe } = await sb.functions.invoke("activity-comment-email", { body: { comment_id: data.id, schema: DB_SCHEMA || "public" } });
+          if (fe || (r && r.ok === false)) cmHint("Comentário publicado, mas o aviso por e-mail não foi enviado.", true);
+          else if (r?.sent) cmHint(r.test ? "Comentário publicado. Aviso por e-mail enviado (teste: chegou só para você)." : "Comentário publicado. Aviso por e-mail enviado.");
+          else cmHint("Comentário publicado.");
+        } catch (e) {
+          console.warn("Aviso de citação:", e);
+          cmHint("Comentário publicado, mas o aviso por e-mail não foi enviado.", true);
+        }
+      }
+    } catch (e) {
+      cmHint("Não foi possível comentar: " + (e.message || e), true);
+    } finally {
+      const b2 = document.querySelector('[data-proc="cm-send"]');
+      if (b2) b2.disabled = false;
+    }
+  }
+
+  async function deleteComment(id) {
+    const m = st.amodal;
+    if (!m || !Array.isArray(m.comments)) return;
+    if (m.cmDelArm !== id) { m.cmDelArm = id; return renderComments(); }
+    try {
+      const { error } = await db.from("activity_comments").delete().eq("id", id);
+      if (error) throw error;
+      m.comments = m.comments.filter((c) => c.id !== id);
+      m.cmDelArm = null;
+      renderComments();
+      cmHint("Comentário excluído.");
+    } catch (e) {
+      cmHint("Não foi possível excluir: " + (e.message || e), true);
+    }
   }
 
   // Detalhes (somente leitura): é o que abre ao clicar numa atividade; "Editar" leva ao formulário.
@@ -927,6 +1094,7 @@
             ${a.notes ? `<div class="sm:col-span-2"><dt class="text-xs text-brand-slate">Observações</dt><dd class="text-sm text-brand-navy mt-0.5 whitespace-pre-wrap break-words">${esc(a.notes)}</dd></div>` : ""}
           </dl>
           ${m.extra ? m.extra() : ""}
+          ${commentsSectionHtml(m)}
           <div class="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" data-proc="act-edit" class="btn-primary">Editar</button>
             ${canc || !m.toggle ? "" : `<button type="button" data-proc="act-toggle" class="px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white">${done ? "Reabrir" : "Marcar como concluída"}</button>`}
@@ -938,8 +1106,9 @@
 
   // ctx: { ctx: "detail"|"agenda", after, backTo, procTitle, toggle(id), getAct() }
   function openActDetails(a, ctx) {
-    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null, extra: ctx?.extra || null, onMove: ctx?.onMove || null };
+    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null, extra: ctx?.extra || null, onMove: ctx?.onMove || null, comments: null, cmDraft: "", cmDelArm: null };
     renderActModal();
+    loadComments(st.amodal);
   }
 
   function renderActModal() {
