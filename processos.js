@@ -1735,7 +1735,7 @@
         db.from("process_activities")
           .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants,context_label,completed_at")
           .or(OPEN_OR_DONE_TODAY())
-          .or(`responsible_id.eq.${uid},participants.cs.{${uid}}`)
+          .eq("responsible_id", uid)
           .order("due_date").order("id")
       ),
       db.from("process_timesheets").select("minutes,work_date").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
