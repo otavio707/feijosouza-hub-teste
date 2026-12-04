@@ -1866,7 +1866,7 @@
   // --------------------------------------------------------------------------
 
   const WEEKDAYS = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
-  const md = { filter: null, acts: [], procs: new Map(), minutes: 0, loaded: false, token: 0, picker: null, cites: [], citeActs: new Map(), citeProcs: new Map() };
+  const md = { filter: null, acts: [], procs: new Map(), minutes: 0, loaded: false, token: 0, picker: null, cites: [], citeActs: new Map(), citeProcs: new Map(), hub: null };
 
   function dueLabel(iso) {
     const d = daysUntil(iso);
@@ -1939,6 +1939,56 @@
         </div>`;
   }
 
+  // Resumo do Hub no "Meu dia" (somente leitura): home office de hoje, férias próximas e último aviso.
+  // Qualquer falha aqui só esconde o bloco; nunca derruba o "Meu dia".
+  async function loadHubInfo() {
+    md.hub = null;
+    try {
+      await ensurePeople().catch(() => {});
+      const today = todayISO();
+      const horizon = toISODate(new Date(Date.now() + 30 * 86400000));
+      const [ho, vac, ann] = await Promise.all([
+        sb.from("homeoffice_entries").select("user_id,period").eq("entry_date", today),
+        sb.from("vacations").select("user_id,start_date,end_date,status,profiles!user_id!inner(full_name,email)").is("profiles.left_at", null).neq("status", "rejected").gte("end_date", today).lte("start_date", horizon).order("start_date", { ascending: true }).limit(8),
+        sb.from("announcements").select("title,body,created_at").order("created_at", { ascending: false }).limit(2),
+      ]);
+      const byUser = new Map();
+      (ho.data || []).forEach((e) => { if (!byUser.has(e.user_id)) byUser.set(e.user_id, []); byUser.get(e.user_id).push(e.period); });
+      const hoList = [...byUser.entries()].map(([id, periods]) => {
+        const name = personName(id) || "—";
+        return name + (isFullDayPeriods(periods) ? "" : ` (${PERIOD_LABELS[periods[0]] || ""})`);
+      }).sort((x, y) => x.localeCompare(y, "pt-BR"));
+      md.hub = { ok: !ho.error || !vac.error || !ann.error, ho: ho.error ? null : hoList, vac: vac.error ? null : vac.data || [], ann: ann.error ? null : ann.data || [] };
+    } catch (e) {
+      console.warn("Hub no Meu dia:", e);
+      md.hub = null;
+    }
+  }
+
+  function hubHtml() {
+    const h = md.hub;
+    if (!h) return "";
+    const today = todayISO();
+    const col = (title, body) => `<div class="min-w-0"><p class="text-xs font-medium uppercase tracking-wide text-brand-slate mb-1.5">${title}</p>${body}</div>`;
+    const none = (t) => `<p class="text-sm text-brand-slate">${t}</p>`;
+    const hoBody = h.ho === null ? none("Indisponível no momento.") : h.ho.length ? `<p class="text-sm font-medium text-brand-navy mb-0.5">${h.ho.length} ${h.ho.length === 1 ? "pessoa" : "pessoas"}</p><p class="text-sm text-brand-navy break-words">${esc(h.ho.join(", "))}</p>` : none("Ninguém hoje.");
+    const vacBody = h.vac === null ? none("Indisponível no momento.") : h.vac.length
+      ? `<ul class="space-y-1.5">${h.vac.slice(0, 5).map((v) => {
+          const name = v.profiles?.full_name || v.profiles?.email || "—";
+          const now = v.start_date <= today;
+          const range = `${formatDateBR(v.start_date).slice(0, 5)} a ${formatDateBR(v.end_date).slice(0, 5)}`;
+          return `<li class="text-sm text-brand-navy"><b class="font-medium">${esc(name)}</b><span class="text-brand-slate"> · ${now ? "em curso, até " + esc(formatDateBR(v.end_date).slice(0, 5)) : esc(range)}${v.status === "pending" ? " (pendente)" : ""}</span></li>`;
+        }).join("")}</ul>`
+      : none("Nenhuma nos próximos 30 dias.");
+    const annBody = h.ann === null ? none("Indisponível no momento.") : h.ann.length
+      ? h.ann.map((a) => `<div class="mb-2 last:mb-0"><p class="text-sm font-medium text-brand-navy break-words">${esc(a.title)}</p><p class="text-xs text-brand-slate break-words">${esc(String(a.body || "").replace(/\s+/g, " ").slice(0, 90))}${String(a.body || "").length > 90 ? "…" : ""} · ${esc(formatDateBR(String(a.created_at).slice(0, 10)).slice(0, 5))}</p></div>`).join("")
+      : none("Nenhum aviso publicado.");
+    return `<div class="card mt-4">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">No escritório hoje</h3>
+        <div class="grid sm:grid-cols-3 gap-5">${col("Home office hoje", hoBody)}${col("Férias", vacBody)}${col("Avisos", annBody)}</div>
+      </div>`;
+  }
+
   async function loadMeuDia() {
     const uid = currentUser?.id;
     await tsEnsureRef().catch(() => {});
@@ -1956,6 +2006,7 @@
     md.acts = acts.sort(actCmp);
     md.procs = await procTitles(acts.map((a) => a.process_id));
     await loadCitations(uid);
+    await loadHubInfo();
     md.minutes = (ts.data || []).reduce((n, r) => n + (r.minutes || 0), 0);
     md.todayMin = (ts.data || []).filter((r) => r.work_date === todayISO()).reduce((n, r) => n + (r.minutes || 0), 0);
     md.loaded = true;
@@ -2053,7 +2104,8 @@
           </div>
           ${citationsHtml()}
         </div>
-      </div>`;
+      </div>
+      ${hubHtml()}`;
   }
 
   function mdPaint() {
