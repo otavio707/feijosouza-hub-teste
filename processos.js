@@ -2065,17 +2065,6 @@
     const chipHtml = chips.map(([k, l, arr]) => `<button type="button" data-md-filter="${k}" class="md-chip ${filter === k ? "is-on" : ""}">${l} ${arr.length}</button>`).join("");
     const quick = [["prazo", "+ Prazo"], ["audiencia", "+ Audiência"], ["tarefa", "+ Tarefa"], ["ts", "+ Lançar horas"]]
       .map(([k, l], i) => `<button type="button" data-md-add="${k}" class="${i === 0 ? "btn-primary" : "px-4 py-2 text-sm rounded-full border border-slate-200 text-brand-navy hover:bg-slate-100 bg-white"}">${l}</button>`).join("");
-    const hearings = md.acts.filter((a) => a.kind === "audiencia" && isOpenSt(a) && daysUntil(a.due_date) >= 0 && daysUntil(a.due_date) <= 7);
-    const hearingHtml = hearings.length
-      ? hearings.map((a) => {
-          const dt = new Date(a.due_date + "T00:00:00");
-          const p = md.procs.get(a.process_id);
-          return `<li class="flex gap-3 py-2.5 border-t border-slate-100 first:border-t-0 cursor-pointer" data-md-open="${a.id}">
-            <div class="md-date"><small>${WEEKDAYS[dt.getDay()]}</small>${dt.getDate()}</div>
-            <div class="min-w-0"><p class="text-sm font-medium text-brand-navy">${esc(a.title)}</p>
-            <p class="text-xs text-brand-slate truncate">${esc(p?.title || "")}${timeOf(a) ? " · " + esc(timeOf(a)) : ""}</p></div></li>`;
-        }).join("")
-      : `<li class="text-sm text-brand-slate">Nenhuma audiência nos próximos 7 dias.</li>`;
     const empty = md.acts.some(isOpenSt)
       ? "Nada neste filtro."
       : "Você não tem atividades em aberto. Use os botões acima para criar um prazo, uma audiência ou uma tarefa em um processo ou caso.";
@@ -2097,13 +2086,7 @@
           <div class="flex flex-wrap gap-1 mb-2">${chipHtml}</div>
           <ul>${list.length ? list.map(mdRow).join("") : `<li class="py-6 text-sm text-brand-slate text-center">${empty}</li>`}</ul>
         </div>
-        <div class="space-y-4">
-          <div class="card">
-            <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Audiências da semana</h3>
-            <ul>${hearingHtml}</ul>
-          </div>
-          ${citationsHtml()}
-        </div>
+        ${citationsHtml()}
       </div>
       ${hubHtml()}`;
   }
