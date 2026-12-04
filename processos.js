@@ -304,7 +304,7 @@
   async function tsEnsureRef() {
     if (tsRef.loaded) return;
     const [t, g, x] = await Promise.all([
-      db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position").order("position"),
+      db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position,folder_id").order("position"),
       db.from("timesheet_goals").select("role,daily_minutes"),
       db.from("timesheet_exempt").select("user_id"),
     ]);
@@ -1889,7 +1889,7 @@
     const out = new Map();
     const uniq = [...new Set(ids.filter((x) => x != null))];
     for (let i = 0; i < uniq.length; i += 150) {
-      const { data, error } = await db.from("processes").select("id,title,cnj_number,client_name").in("id", uniq.slice(i, i + 150));
+      const { data, error } = await db.from("processes").select("id,title,cnj_number,client_name,folder_id").in("id", uniq.slice(i, i + 150));
       if (error) throw error;
       (data || []).forEach((p) => out.set(p.id, p));
     }
@@ -2478,7 +2478,7 @@
   }
 
   // --- Timesheet geral: horas lançadas por mês, com acesso rápido ao processo ---
-  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], holidays: new Set(), vacations: [], fType: "", fStatus: "", wired: false, loaded: false };
+  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], holidays: new Set(), vacations: [], fType: "", fStatus: "", wired: false, loaded: false, view: "lanc", fech: { rows: [], procs: new Map(), folders: [], groups: [], confirm: null, busy: false, loaded: false } };
   const MONTH_NAMES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
 
   async function loadTimesheetMonth() {
@@ -2503,6 +2503,163 @@
     tsv.vacations = vac.data || [];
     tsv.procs = await procTitles(rows.map((r) => r.process_id));
     tsv.loaded = true;
+  }
+
+  // --------------------------------------------------------------------------
+  // Fechamento do mês: horas e valor por cliente (contrato por hora), só para administradores
+  // --------------------------------------------------------------------------
+
+  async function loadFech() {
+    const from = toISODate(new Date(tsv.y, tsv.m, 1));
+    const to = toISODate(new Date(tsv.y, tsv.m + 1, 0));
+    await tsEnsureRef();
+    const [rows, folders] = await Promise.all([
+      fetchAll(() => db.from("process_timesheets").select("id,process_id,work_date,minutes,type_id,status,amount,context_label,user_id").gte("work_date", from).lte("work_date", to).order("work_date")),
+      db.from("folders").select("id,name").order("name").then(({ data }) => data || []),
+    ]);
+    const f = tsv.fech;
+    f.rows = rows;
+    f.folders = folders;
+    f.procs = await procTitles(rows.map((r) => r.process_id));
+    f.groups = tsFechGroups();
+    f.loaded = true;
+  }
+
+  // Cliente da hora: pasta do contrato (tipo), senão pasta do processo, senão nome do cliente, senão o rótulo do avulso.
+  function tsFechGroups() {
+    const f = tsv.fech;
+    const folderName = (id) => f.folders.find((x) => String(x.id) === String(id))?.name || "";
+    const map = new Map();
+    for (const r of f.rows) {
+      const ty = tsType(r.type_id);
+      if (!ty || !ty.billable) continue;
+      const p = r.process_id ? f.procs.get(r.process_id) : null;
+      let key, label;
+      if (ty.folder_id != null) { key = "f:" + ty.folder_id; label = folderName(ty.folder_id) || "Pasta"; }
+      else if (p?.folder_id != null) { key = "f:" + p.folder_id; label = folderName(p.folder_id) || "Pasta"; }
+      else if (p?.client_name) { key = "c:" + p.client_name; label = p.client_name; }
+      else if (r.context_label) { key = "x:" + r.context_label; label = r.context_label; }
+      else { key = "s:"; label = "Sem cliente (avulso)"; }
+      let g = map.get(key);
+      if (!g) { g = { key, label, minutes: 0, amount: 0, types: new Set(), n: { lancado: 0, faturado: 0, faturado_recebido: 0 }, ids: { lancado: [], faturado: [] }, amt: { lancado: 0, faturado: 0 } }; map.set(key, g); }
+      const v = Number(r.amount || 0);
+      g.minutes += r.minutes;
+      g.amount += v;
+      g.types.add(ty.name);
+      g.n[r.status] = (g.n[r.status] || 0) + 1;
+      if (r.status === "lancado") { g.ids.lancado.push(r.id); g.amt.lancado += v; }
+      else if (r.status === "faturado") { g.ids.faturado.push(r.id); g.amt.faturado += v; }
+    }
+    return [...map.values()].sort((a, b) => b.amount - a.amount || a.label.localeCompare(b.label, "pt-BR"));
+  }
+
+  function tsFechHtml() {
+    const f = tsv.fech;
+    const gs = f.groups;
+    const sum = (fn) => gs.reduce((n, g) => n + fn(g), 0);
+    const toBill = sum((g) => g.amt.lancado);
+    const billed = sum((g) => g.amt.faturado);
+    const recvAmt = gs.reduce((n, g) => n + Math.max(0, g.amount - g.amt.lancado - g.amt.faturado), 0);
+    const statusCell = (g) => {
+      const parts = [];
+      if (g.n.lancado) parts.push(`<span class="${TS_CHIP} ${TS_STATUS_CLS.lancado}">${g.n.lancado} a faturar</span>`);
+      if (g.n.faturado) parts.push(`<span class="${TS_CHIP} ${TS_STATUS_CLS.faturado}">${g.n.faturado} faturado(s)</span>`);
+      if (g.n.faturado_recebido) parts.push(`<span class="${TS_CHIP} ${TS_STATUS_CLS.faturado_recebido}">${g.n.faturado_recebido} recebido(s)</span>`);
+      return parts.join(" ");
+    };
+    const actionCell = (g, i) => {
+      if (f.confirm && f.confirm.i === i) {
+        const what = f.confirm.kind === "fat" ? `Marcar ${g.ids.lancado.length} lançamento(s) (${money(g.amt.lancado)}) como faturados?` : `Voltar ${g.ids.faturado.length} lançamento(s) faturados para “lançado”?`;
+        return `<span class="block text-xs text-brand-slate mb-1">${esc(what)}</span><button type="button" data-tsv-ok="${i}" class="btn-primary text-xs px-3 py-1" ${f.busy ? "disabled" : ""}>Confirmar</button> <button type="button" data-tsv-cancel="1" class="text-xs underline text-brand-slate ml-1">Cancelar</button>`;
+      }
+      const btns = [];
+      if (g.ids.lancado.length) btns.push(`<button type="button" data-tsv-fat="${i}" class="btn-primary text-xs px-3 py-1">Faturar mês</button>`);
+      if (g.ids.faturado.length && !g.n.faturado_recebido) btns.push(`<button type="button" data-tsv-unfat="${i}" class="text-xs underline text-brand-slate ml-2">Desfazer</button>`);
+      return btns.join("") || `<span class="text-xs text-brand-mist">—</span>`;
+    };
+    const rows = gs.length
+      ? gs.map((g, i) => `<tr class="border-t border-slate-100 align-top">
+          <td class="py-2 pr-3 font-medium text-brand-navy">${esc(clip(g.label, 50))}</td>
+          <td class="py-2 pr-3 text-brand-slate text-xs">${esc([...g.types].join(", "))}</td>
+          <td class="py-2 pr-3 text-right whitespace-nowrap">${esc(fmtMin(g.minutes))}</td>
+          <td class="py-2 pr-3 text-right whitespace-nowrap font-medium text-brand-navy">${esc(money(g.amount))}</td>
+          <td class="py-2 pr-3">${statusCell(g)}</td>
+          <td class="py-2 text-right whitespace-nowrap">${actionCell(g, i)}</td></tr>`).join("")
+      : `<tr><td colspan="6" class="py-6 text-center text-brand-slate">Nenhuma hora cobrável neste mês.</td></tr>`;
+    const contracts = tsRef.types.filter((t) => t.billable && Number(t.hourly_rate) > 0);
+    const folderOpts = (cur) => `<option value="">— sem pasta (usa a pasta de cada processo) —</option>` + f.folders.map((x) => `<option value="${esc(x.id)}" ${String(cur) === String(x.id) ? "selected" : ""}>${esc(x.name)}</option>`).join("");
+    const contractRows = contracts.map((t) => `<tr class="border-t border-slate-100">
+        <td class="py-2 pr-3 text-brand-navy">${esc(t.name)}${t.active ? "" : ` <span class="text-xs text-brand-mist">(inativo)</span>`}</td>
+        <td class="py-2 pr-3 text-right whitespace-nowrap text-brand-slate">${esc(money(t.hourly_rate))}/h</td>
+        <td class="py-2"><select data-tsv-contract="${esc(t.id)}" class="${INPUT} w-full sm:max-w-[22rem]" aria-label="Pasta do cliente do contrato ${esc(t.name)}">${folderOpts(t.folder_id)}</select></td></tr>`).join("");
+    return `
+      <div class="flex flex-wrap items-center gap-2 mb-4">
+        <button type="button" data-tsv-month="-1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Mês anterior">‹</button>
+        <span class="font-heading font-semibold text-brand-navy min-w-[9rem] text-center">${MONTH_NAMES[tsv.m]} ${tsv.y}</span>
+        <button type="button" data-tsv-month="1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Próximo mês">›</button>
+        ${tsViewToggle()}
+      </div>
+      <div class="grid grid-cols-2 sm:grid-cols-3 max-w-2xl gap-3 mb-4">
+        <div class="stat-card"><p class="stat-label">A faturar</p><p class="stat-value">${esc(money(toBill))}</p><p class="stat-sub">horas ainda “lançadas”</p></div>
+        <div class="stat-card"><p class="stat-label">Faturado</p><p class="stat-value">${esc(money(billed))}</p><p class="stat-sub">aguardando recebimento</p></div>
+        <div class="stat-card"><p class="stat-label">Recebido</p><p class="stat-value">${esc(money(recvAmt))}</p><p class="stat-sub">faturado e recebido</p></div>
+      </div>
+      <div class="card overflow-x-auto mb-4">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Fechamento do mês por cliente</h3>
+        <p class="text-xs text-brand-slate mb-3">Só entram horas de tipos cobráveis. “Faturar mês” marca as horas do cliente como faturadas. No Nemo oficial, este mesmo botão cria a receita faturada no Financeiro; durante o teste nada é gravado lá.</p>
+        <table class="w-full min-w-[760px] text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Cliente</th><th class="pb-2 pr-3">Contrato</th><th class="pb-2 pr-3 text-right">Horas</th><th class="pb-2 pr-3 text-right">Valor</th><th class="pb-2 pr-3">Situação</th><th class="pb-2"></th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
+      <div class="card overflow-x-auto">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Contratos por hora e pasta do cliente</h3>
+        <p class="text-xs text-brand-slate mb-3">Escolha a pasta do cliente de cada contrato. Contratos sem pasta usam a pasta de cada processo (ou o nome do cliente). O valor da hora de cada contrato continua sendo o do tipo de lançamento.</p>
+        <table class="w-full min-w-[560px] text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Contrato</th><th class="pb-2 pr-3 text-right">Valor da hora</th><th class="pb-2">Pasta do cliente</th></tr></thead><tbody>${contractRows || `<tr><td colspan="3" class="py-4 text-brand-slate">Nenhum tipo cobrável com valor.</td></tr>`}</tbody></table>
+      </div>`;
+  }
+
+  const tsViewToggle = () => isAdmin()
+    ? `<span class="inline-flex gap-1 sm:ml-2">${[["lanc", "Lançamentos"], ["fech", "Fechamento do mês"]].map(([k, l]) => `<button type="button" data-tsv-view="${k}" class="px-3 py-1.5 text-sm rounded-full border ${tsv.view === k ? "border-brand-navy bg-brand-navy text-white" : "border-slate-200 bg-white hover:bg-slate-100"}">${l}</button>`).join("")}</span>`
+    : "";
+
+  async function tsFechAct(i, kind) {
+    const f = tsv.fech;
+    const g = f.groups[i];
+    if (!g || f.busy || !isAdmin()) return;
+    f.busy = true;
+    try {
+      const monthIso = toISODate(new Date(tsv.y, tsv.m, 1));
+      const ids = kind === "fat" ? g.ids.lancado : g.ids.faturado;
+      for (let k = 0; k < ids.length; k += 100) {
+        const { error } = await db.from("process_timesheets").update({ status: kind === "fat" ? "faturado" : "lancado" }).in("id", ids.slice(k, k + 100));
+        if (error) throw error;
+      }
+      if (kind === "fat") {
+        const { error } = await db.from("timesheet_closings").insert({ month: monthIso, client_key: g.key, client_label: g.label, minutes: g.minutes, amount: Math.round(g.amt.lancado * 100) / 100, closed_by: currentUser?.id || null });
+        if (error && error.code !== "23505") throw error;
+      } else {
+        const { error } = await db.from("timesheet_closings").update({ reopened_at: new Date().toISOString() }).eq("month", monthIso).eq("client_key", g.key).is("reopened_at", null);
+        if (error) throw error;
+      }
+      f.confirm = null;
+      f.busy = false;
+      await refreshTimesheet();
+      flash(kind === "fat" ? `Mês faturado para ${g.label}.` : `Faturamento de ${g.label} desfeito.`);
+    } catch (e) {
+      f.busy = false;
+      f.confirm = null;
+      await refreshTimesheet().catch(() => {});
+      flash("Não foi possível concluir: " + (e.message || e), "error");
+    }
+  }
+
+  async function tsSetContractFolder(typeId, folderId) {
+    if (!isAdmin()) return;
+    const { error } = await db.from("timesheet_types").update({ folder_id: folderId || null }).eq("id", typeId);
+    if (error) { flash("Não foi possível salvar a pasta do contrato: " + error.message, "error"); return; }
+    const t = tsType(typeId);
+    if (t) t.folder_id = folderId || null;
+    tsv.fech.groups = tsFechGroups();
+    $("ts-root").innerHTML = timesheetPageHtml();
+    flash("Pasta do contrato atualizada.");
   }
 
   // Meta diária do mês para uma pessoa: dias úteis, menos feriados cadastrados, férias aprovadas e dias após a saída.
@@ -2555,6 +2712,7 @@
   }
 
   function timesheetPageHtml() {
+    if (tsv.view === "fech" && isAdmin()) return tsFechHtml();
     const nameOf = (id) => tsv.people.find((p) => p.id === id)?.full_name || "—";
     const total = tsv.rows.reduce((n, r) => n + r.minutes, 0);
     const days = new Set(tsv.rows.map((r) => r.work_date)).size;
@@ -2591,6 +2749,7 @@
         <button type="button" data-tsv-month="-1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Mês anterior">‹</button>
         <span class="font-heading font-semibold text-brand-navy min-w-[9rem] text-center">${MONTH_NAMES[tsv.m]} ${tsv.y}</span>
         <button type="button" data-tsv-month="1" class="px-3 py-1.5 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100" aria-label="Próximo mês">›</button>
+        ${tsViewToggle()}
         ${whoSel}
         <button type="button" data-tsv-add="1" class="btn-primary sm:ml-auto">+ Lançar horas</button>
       </div>
@@ -2620,12 +2779,22 @@
           tsv.y = d.getFullYear(); tsv.m = d.getMonth();
           return void refreshTimesheet();
         }
+        const vw = t.closest("[data-tsv-view]");
+        if (vw) { tsv.view = vw.dataset.tsvView; tsv.fech.confirm = null; return void refreshTimesheet(); }
+        const fat = t.closest("[data-tsv-fat]");
+        if (fat) { tsv.fech.confirm = { i: Number(fat.dataset.tsvFat), kind: "fat" }; return void (root.innerHTML = timesheetPageHtml()); }
+        const unf = t.closest("[data-tsv-unfat]");
+        if (unf) { tsv.fech.confirm = { i: Number(unf.dataset.tsvUnfat), kind: "unfat" }; return void (root.innerHTML = timesheetPageHtml()); }
+        const okb = t.closest("[data-tsv-ok]");
+        if (okb) return void tsFechAct(Number(okb.dataset.tsvOk), tsv.fech.confirm?.kind === "unfat" ? "unfat" : "fat");
+        if (t.closest("[data-tsv-cancel]")) { tsv.fech.confirm = null; return void (root.innerHTML = timesheetPageHtml()); }
         if (t.closest("[data-tsv-add]")) return void openTsModal();
         const op = t.closest("[data-tsv-open]");
         if (op) openFromHome(Number(op.dataset.tsvOpen), "ts", null, "timesheet");
       });
       root.addEventListener("change", (e) => {
-        if (e.target.id === "tsv-who") { tsv.who = e.target.value; refreshTimesheet(); }
+        if (e.target.dataset && e.target.dataset.tsvContract) tsSetContractFolder(e.target.dataset.tsvContract, e.target.value);
+        else if (e.target.id === "tsv-who") { tsv.who = e.target.value; refreshTimesheet(); }
         else if (e.target.id === "tsv-type") { tsv.fType = e.target.value; root.innerHTML = timesheetPageHtml(); }
         else if (e.target.id === "tsv-status") { tsv.fStatus = e.target.value; root.innerHTML = timesheetPageHtml(); }
       });
@@ -2639,6 +2808,7 @@
     const root = $("ts-root");
     try {
       await loadTimesheetMonth();
+      if (tsv.view === "fech" && isAdmin()) await loadFech();
       root.innerHTML = timesheetPageHtml();
     } catch (e) {
       root.innerHTML = `<p class="text-sm text-rose-700">Não foi possível carregar o timesheet: ${esc(e.message || e)}</p>`;
