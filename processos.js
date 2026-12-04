@@ -804,7 +804,8 @@
     const d = m.draft;
     const k = ACT_KINDS[d.kind] || ACT_KINDS.tarefa;
     const fld = (label, inner, cls = "") => `<label class="text-xs text-brand-slate block ${cls}">${label}${inner}</label>`;
-    const respOpts = `<option value=""></option>` + st.people.map((p) => `<option value="${esc(p.id)}" ${d.responsible_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
+    const isShared = !d.responsible_id && String(d.responsible_label || "").trim().toLowerCase() === "contencioso";
+    const respOpts = `<option value=""></option><option value="@contencioso" ${isShared ? "selected" : ""}>Contencioso (caixa compartilhada)</option>` + st.people.map((p) => `<option value="${esc(p.id)}" ${d.responsible_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
     const parts = st.people.map((p) => `<label class="flex items-center gap-2 text-sm text-brand-navy"><input type="checkbox" data-af-part="${esc(p.id)}" ${d.participants.includes(p.id) ? "checked" : ""} />${esc(p.full_name || "—")}</label>`).join("");
     const extra = d.kind === "prazo" ? "hidden" : "";
     return `
@@ -960,7 +961,9 @@
     const title = v("af-title");
     if (!title) return { error: "Informe o título." };
     if (!v("af-date")) return { error: "Informe a data." };
-    const resp = v("af-resp") || null;
+    const respRaw = v("af-resp") || null;
+    const toShared = respRaw === "@contencioso"; // caixa compartilhada: sem pessoa, só o rótulo
+    const resp = toShared ? null : respRaw;
     const participants = [...document.querySelectorAll("[data-af-part]")].filter((c) => c.checked).map((c) => c.dataset.afPart).filter((id) => id !== resp);
     const alert = Math.max(0, Math.min(365, parseInt(v("af-alert"), 10) || 0));
     const endDate = kind === "prazo" ? "" : v("af-end");
@@ -974,7 +977,7 @@
         due_time: kind === "prazo" ? null : nul(v("af-time")),
         location: kind === "prazo" ? null : nul(v("af-loc")),
         alert_days: alert, status: v("af-status") || "a_fazer",
-        responsible_id: resp, participants, notes: nul(v("af-notes")),
+        responsible_id: resp, responsible_label: toShared ? "contencioso" : null, participants, notes: nul(v("af-notes")),
         ...($("af-kb") ? { kanban_column_id: v("af-kb") || null } : {}),
       },
     };
@@ -1284,13 +1287,16 @@
         row.completed_at = null;
         row.completed_by = null;
       }
+      let savedId = m.id;
       if (m.id == null) {
-        const { error } = await db.from("process_activities").insert({ ...row, process_id: m.process_id });
+        const { data: ins, error } = await db.from("process_activities").insert({ ...row, process_id: m.process_id }).select("id").single();
         if (error) throw error;
+        savedId = ins?.id;
       } else {
         const { error } = await db.from("process_activities").update(row).eq("id", m.id);
         if (error) throw error;
       }
+      notifyDelegation(savedId, row, prev);
       if (row.status === "concluida" && !wasDone) await logCompletion(row, m.process_id);
       st.amodal = null;
       renderActModal();
@@ -1300,6 +1306,24 @@
     } catch (e) {
       if (btn) btn.disabled = false;
       setActError("Não foi possível salvar: " + (e.message || e));
+    }
+  }
+
+  // Avisa por e-mail quem recebeu a atividade (pessoa ou Contencioso). Só chama a função quando o
+  // responsável é novo e não é a própria pessoa; falha no envio nunca atrapalha o salvamento.
+  async function notifyDelegation(id, row, prev) {
+    try {
+      if (!id) return;
+      const key = row.responsible_id || (row.responsible_label ? "label:" + String(row.responsible_label).toLowerCase() : null);
+      if (!key) return;
+      const prevKey = prev ? prev.responsible_id || (prev.responsible_label ? "label:" + String(prev.responsible_label).toLowerCase() : null) : null;
+      if (key === prevKey) return;
+      if (row.responsible_id && row.responsible_id === currentUser?.id) return;
+      const { data, error } = await sb.functions.invoke("activity-delegation-email", { body: { activity_id: id, schema: DB_SCHEMA || "public" } });
+      if (error || (data && data.ok === false)) console.warn("Aviso por e-mail não enviado:", error?.message || data?.error);
+      else if (data?.sent) flash(data.test ? "Aviso por e-mail enviado (teste: chegou só para você)." : "Aviso por e-mail enviado.");
+    } catch (e) {
+      console.warn("Aviso por e-mail:", e);
     }
   }
 
