@@ -2478,7 +2478,7 @@
   }
 
   // --- Timesheet geral: horas lançadas por mês, com acesso rápido ao processo ---
-  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], holidays: new Set(), vacations: [], fType: "", fStatus: "", wired: false, loaded: false, view: "lanc", fech: { rows: [], procs: new Map(), folders: [], groups: [], confirm: null, busy: false, loaded: false } };
+  const tsv = { y: new Date().getFullYear(), m: new Date().getMonth(), who: "me", rows: [], procs: new Map(), people: [], holidays: new Set(), vacations: [], fType: "", fStatus: "", wired: false, loaded: false, view: "lanc", fech: { rows: [], procs: new Map(), folders: [], groups: [], hourly: [], confirm: null, busy: false, loaded: false } };
   const MONTH_NAMES = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"];
 
   async function loadTimesheetMonth() {
@@ -2517,7 +2517,9 @@
       fetchAll(() => db.from("process_timesheets").select("id,process_id,work_date,minutes,type_id,status,amount,context_label,user_id").gte("work_date", from).lte("work_date", to).order("work_date")),
       db.from("folders").select("id,name").order("name").then(({ data }) => data || []),
     ]);
+    const hr = await db.from("timesheet_hourly_clients").select("client_key,client_label").order("client_label");
     const f = tsv.fech;
+    f.hourly = hr.data || [];
     f.rows = rows;
     f.folders = folders;
     f.procs = await procTitles(rows.map((r) => r.process_id));
@@ -2555,7 +2557,10 @@
 
   function tsFechHtml() {
     const f = tsv.fech;
-    const gs = f.groups;
+    const hset = new Set(f.hourly.map((h) => h.client_key));
+    const hourlyIdx = f.groups.map((g, i) => i).filter((i) => hset.has(f.groups[i].key));
+    const otherIdx = f.groups.map((g, i) => i).filter((i) => !hset.has(f.groups[i].key));
+    const gs = hourlyIdx.map((i) => f.groups[i]);
     const sum = (fn) => gs.reduce((n, g) => n + fn(g), 0);
     const toBill = sum((g) => g.amt.lancado);
     const billed = sum((g) => g.amt.faturado);
@@ -2577,15 +2582,20 @@
       if (g.ids.faturado.length && !g.n.faturado_recebido) btns.push(`<button type="button" data-tsv-unfat="${i}" class="text-xs underline text-brand-slate ml-2">Desfazer</button>`);
       return btns.join("") || `<span class="text-xs text-brand-mist">—</span>`;
     };
-    const rows = gs.length
-      ? gs.map((g, i) => `<tr class="border-t border-slate-100 align-top">
+    const rows = hourlyIdx.length
+      ? hourlyIdx.map((i) => { const g = f.groups[i]; return `<tr class="border-t border-slate-100 align-top">
           <td class="py-2 pr-3 font-medium text-brand-navy">${esc(clip(g.label, 50))}</td>
           <td class="py-2 pr-3 text-brand-slate text-xs">${esc([...g.types].join(", "))}</td>
           <td class="py-2 pr-3 text-right whitespace-nowrap">${esc(fmtMin(g.minutes))}</td>
           <td class="py-2 pr-3 text-right whitespace-nowrap font-medium text-brand-navy">${esc(money(g.amount))}</td>
           <td class="py-2 pr-3">${statusCell(g)}</td>
-          <td class="py-2 text-right whitespace-nowrap">${actionCell(g, i)}</td></tr>`).join("")
-      : `<tr><td colspan="6" class="py-6 text-center text-brand-slate">Nenhuma hora cobrável neste mês.</td></tr>`;
+          <td class="py-2 text-right whitespace-nowrap">${actionCell(g, i)}</td></tr>`; }).join("")
+      : `<tr><td colspan="6" class="py-6 text-center text-brand-slate">Nenhuma hora de cliente por hora neste mês.</td></tr>`;
+    const otherRows = otherIdx.map((i) => { const g = f.groups[i]; return `<tr class="border-t border-slate-100">
+        <td class="py-2 pr-3 text-brand-navy">${esc(clip(g.label, 50))}</td>
+        <td class="py-2 pr-3 text-right whitespace-nowrap">${esc(fmtMin(g.minutes))}</td>
+        <td class="py-2 text-right"><button type="button" data-tsv-hadd="${i}" class="text-xs underline text-brand-slate">É cliente por hora</button></td></tr>`; }).join("");
+    const hourlyChips = f.hourly.map((h, i) => `<span class="inline-flex items-center gap-1 border border-slate-200 rounded-full bg-white px-3 py-1 text-xs text-brand-navy mr-2 mb-2">${esc(clip(h.client_label, 40))}<button type="button" data-tsv-hdel="${i}" class="text-brand-mist hover:text-brand-navy" aria-label="Tirar ${esc(h.client_label)} da lista de clientes por hora">×</button></span>`).join("");
     const contracts = tsRef.types.filter((t) => t.billable && Number(t.hourly_rate) > 0);
     const folderOpts = (cur) => `<option value="">— sem pasta (usa a pasta de cada processo) —</option>` + f.folders.map((x) => `<option value="${esc(x.id)}" ${String(cur) === String(x.id) ? "selected" : ""}>${esc(x.name)}</option>`).join("");
     const contractRows = contracts.map((t) => `<tr class="border-t border-slate-100">
@@ -2608,6 +2618,13 @@
         <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Fechamento do mês por cliente</h3>
         <p class="text-xs text-brand-slate mb-3">Só entram horas de tipos cobráveis. “Faturar mês” marca as horas do cliente como faturadas. No Nemo oficial, este mesmo botão cria a receita faturada no Financeiro; durante o teste nada é gravado lá.</p>
         <table class="w-full min-w-[760px] text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Cliente</th><th class="pb-2 pr-3">Contrato</th><th class="pb-2 pr-3 text-right">Horas</th><th class="pb-2 pr-3 text-right">Valor</th><th class="pb-2 pr-3">Situação</th><th class="pb-2"></th></tr></thead><tbody>${rows}</tbody></table>
+      </div>
+      <div class="card mb-4">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Clientes cobrados por hora</h3>
+        <p class="text-xs text-brand-slate mb-3">Só estes clientes entram no fechamento. Mensalistas e êxito ficam de fora, mesmo que tenham horas lançadas.</p>
+        <div>${hourlyChips || `<span class="text-xs text-brand-slate">Nenhum cliente cadastrado.</span>`}</div>
+        ${otherRows ? `<h4 class="text-xs uppercase text-brand-mist mt-3 mb-1">Com horas neste mês, fora do fechamento</h4>
+        <table class="w-full min-w-[420px] text-sm text-left"><tbody>${otherRows}</tbody></table>` : ""}
       </div>
       <div class="card overflow-x-auto">
         <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Contratos por hora e pasta do cliente</h3>
@@ -2649,6 +2666,22 @@
       await refreshTimesheet().catch(() => {});
       flash("Não foi possível concluir: " + (e.message || e), "error");
     }
+  }
+
+  async function tsHourlySet(i, add) {
+    const f = tsv.fech;
+    if (!isAdmin() || f.busy) return;
+    const row = add ? f.groups[i] : f.hourly[i];
+    if (!row) return;
+    const key = add ? row.key : row.client_key;
+    const label = add ? row.label : row.client_label;
+    const { error } = add
+      ? await db.from("timesheet_hourly_clients").insert({ client_key: key, client_label: label })
+      : await db.from("timesheet_hourly_clients").delete().eq("client_key", key);
+    if (error && error.code !== "23505") { flash("Não foi possível salvar: " + error.message, "error"); return; }
+    f.confirm = null;
+    await refreshTimesheet();
+    flash(add ? `${label} agora é cliente por hora.` : `${label} saiu da lista de clientes por hora.`);
   }
 
   async function tsSetContractFolder(typeId, folderId) {
@@ -2785,6 +2818,10 @@
         if (fat) { tsv.fech.confirm = { i: Number(fat.dataset.tsvFat), kind: "fat" }; return void (root.innerHTML = timesheetPageHtml()); }
         const unf = t.closest("[data-tsv-unfat]");
         if (unf) { tsv.fech.confirm = { i: Number(unf.dataset.tsvUnfat), kind: "unfat" }; return void (root.innerHTML = timesheetPageHtml()); }
+        const had = t.closest("[data-tsv-hadd]");
+        if (had) return void tsHourlySet(Number(had.dataset.tsvHadd), true);
+        const hdl = t.closest("[data-tsv-hdel]");
+        if (hdl) return void tsHourlySet(Number(hdl.dataset.tsvHdel), false);
         const okb = t.closest("[data-tsv-ok]");
         if (okb) return void tsFechAct(Number(okb.dataset.tsvOk), tsv.fech.confirm?.kind === "unfat" ? "unfat" : "fat");
         if (t.closest("[data-tsv-cancel]")) { tsv.fech.confirm = null; return void (root.innerHTML = timesheetPageHtml()); }
