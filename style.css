@@ -337,7 +337,7 @@ body.rp-open > *:not(#rel-print) { display: none !important; }
 .rp-table th { text-align: left; font-size: 0.68rem; text-transform: uppercase; letter-spacing: 0.03em; color: #51606F; border-bottom: 1.5px solid #222E40; padding: 0.35rem 0.4rem; }
 .rp-table td { padding: 0.35rem 0.4rem; border-bottom: 1px solid #E7EBF0; vertical-align: top; }
 .rp-table .r { text-align: right; }
-.rp-table .nw { white-space: nowrap; }
+.rp-table .nw, .rp-table td.r, .rp-table th.r { white-space: nowrap; }
 .rp-table tr.tot td { font-weight: 700; border-top: 1.5px solid #222E40; border-bottom: 0; }
 .rp-small td, .rp-small th { font-size: 0.7rem; }
 .rp-table tr { break-inside: avoid; }
