@@ -1,12 +1,12 @@
 // ============================================================================
-// Hub Feijó Souza — lógica principal (vanilla JS + Supabase)
+// Nemo — lógica principal (vanilla JS + Supabase)
 // ============================================================================
 
 const cfg = window.HUB_CONFIG;
 const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY);
 
-document.getElementById("login-office-name").textContent = `Hub ${cfg.OFFICE_NAME}`;
-document.getElementById("app-office-name").textContent = `Hub ${cfg.OFFICE_NAME}`;
+document.getElementById("login-office-name").textContent = "Nemo";
+document.getElementById("app-office-name").textContent = "Nemo";
 
 let currentUser = null;
 let currentProfile = null;
@@ -131,7 +131,7 @@ async function ensureProfileLoaded(user) {
 
 // ----------------------------------------------------------------------------
 // Histórico do navegador: a setinha de voltar do navegador (e do celular) leva
-// à tela anterior do Hub, em vez de sair do site. Cada passo guarda a tela e,
+// à tela anterior do Nemo, em vez de sair do site. Cada passo guarda a tela e,
 // em Processos, a pasta/processo aberto.
 // ----------------------------------------------------------------------------
 
@@ -222,7 +222,7 @@ function setupNav() {
   });
 }
 
-// Qual item do menu fica marcado em cada tela (as demais ficam sob "Escritório").
+// Qual item do menu fica marcado em cada tela (as demais ficam sob "Hub").
 function markNav(key) {
   const k = key === "home" || key === "processos" || key === "agenda" || key === "kanban" || key === "timesheet" || key === "relatorios" ? key : "office";
   document.querySelectorAll("[data-nav]").forEach((el) => el.classList.toggle("is-active", el.dataset.nav === k));
@@ -378,7 +378,7 @@ function defaultInternRotationStartIso() {
 // quinzena — e quando a sessão usada por ela expirava sem ninguém perceber,
 // o rodízio simplesmente parava de avançar, sem avisar ninguém (foi o que
 // aconteceu antes desta mudança). Calculando o núcleo por fórmula, a partir
-// só da data de hoje, o Hub sempre mostra o valor certo assim que a tela é
+// só da data de hoje, o Nemo sempre mostra o valor certo assim que a tela é
 // aberta — não existe mais nada para "rodar" ou agendar, e portanto nada que
 // possa silenciosamente parar de rodar.
 const INTERN_ROTATION_SEQUENCE = ["Sherwood", "Licitação + Embraprec + Geral"];
@@ -1355,7 +1355,7 @@ async function loadVacations() {
     if (infoEl) {
       if (created?.status === "pending") {
         infoEl.textContent =
-          "Pedido registrado, mas fica PENDENTE DE APROVAÇÃO porque passa de 5 dias úteis. A administração vai ver o pedido no Hub.";
+          "Pedido registrado, mas fica PENDENTE DE APROVAÇÃO porque passa de 5 dias úteis. A administração vai ver o pedido no Nemo.";
         infoEl.classList.remove("hidden");
       } else {
         infoEl.classList.add("hidden");
@@ -2261,7 +2261,7 @@ async function renderManualsList() {
 // ----------------------------------------------------------------------------
 // FSA Estudos — FSA Talks (temas relevantes e atuais) e FSA Debates (leitura
 // prévia, apresentação e debate). Cada encontro tem data, tema, apresentador e
-// materiais (PDF/Word/PowerPoint enviados ao Hub ou links). Só administradores
+// materiais (PDF/Word/PowerPoint enviados ao Nemo ou links). Só administradores
 // cadastram os encontros; qualquer pessoa pode anexar materiais. Os arquivos
 // ficam num bucket PRIVADO ("study") e são abertos por link temporário.
 // ----------------------------------------------------------------------------
@@ -2697,7 +2697,7 @@ function buildStudyCard(s, materials) {
       <input data-m-file type="file" accept=".pdf,.doc,.docx,.ppt,.pptx,.xls,.xlsx" class="border border-slate-200 rounded-lg px-3 py-2 text-sm bg-white file:mr-3 file:py-1 file:px-3 file:rounded-full file:border-0 file:bg-brand-navy file:text-white file:text-xs file:cursor-pointer" />
       <input data-m-url type="url" placeholder="ou cole um link (https://...)" class="border border-slate-200 rounded-lg px-3 py-2 text-sm" />
     </div>
-    <p class="text-xs text-brand-mist mt-2">Arquivo de até 50 MB (PDF, Word, PowerPoint ou Excel), visível somente para quem está logado no Hub. Envie arquivo ou link.</p>
+    <p class="text-xs text-brand-mist mt-2">Arquivo de até 50 MB (PDF, Word, PowerPoint ou Excel), visível somente para quem está logado no Nemo. Envie arquivo ou link.</p>
     <p data-m-error class="text-sm text-red-500 mt-2 hidden"></p>
     <button type="button" data-m-add class="mt-3 btn-primary">Anexar</button>
   `;
