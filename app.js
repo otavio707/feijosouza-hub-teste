@@ -224,7 +224,7 @@ function setupNav() {
 
 // Qual item do menu fica marcado em cada tela (as demais ficam sob "Escritório").
 function markNav(key) {
-  const k = key === "home" || key === "processos" || key === "agenda" || key === "kanban" || key === "timesheet" ? key : "office";
+  const k = key === "home" || key === "processos" || key === "agenda" || key === "kanban" || key === "timesheet" || key === "relatorios" ? key : "office";
   document.querySelectorAll("[data-nav]").forEach((el) => el.classList.toggle("is-active", el.dataset.nav === k));
 }
 
@@ -242,6 +242,7 @@ function goToPanel(key, opts) {
   if (key === "agenda" && window.renderAgenda) window.renderAgenda().catch((e) => console.error("Agenda:", e));
   if (key === "kanban" && window.renderKanban) window.renderKanban().catch((e) => console.error("Kanban:", e));
   if (key === "timesheet" && window.renderTimesheet) window.renderTimesheet().catch((e) => console.error("Timesheet:", e));
+  if (key === "relatorios" && window.renderReports) window.renderReports().catch((e) => console.error("Relatórios:", e));
   if (key === "equipe") renderTeamCalendar().catch((e) => console.error("Calendário:", e));
   if (key === "pedidos") renderRequests().catch((e) => console.error("Pedidos:", e));
   if (key === "comercial" && window.renderCrm) window.renderCrm().catch((e) => console.error("Comercial:", e));

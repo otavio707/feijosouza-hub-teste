@@ -19,8 +19,8 @@
      https://www.npmjs.com/package/@supabase/supabase-js antes de trocar o
      número abaixo. -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0" integrity="sha384-JBR+x8blGwjDRO63aHCGiZMD4VNiTR4ZUGA+N6ZKLf3zNt1fK8IBpcgPaMrxqWBp" crossorigin="anonymous"></script>
-<link rel="stylesheet" href="style.css?v=8" />
-<link rel="stylesheet" href="tailwind.css?v=13" />
+<link rel="stylesheet" href="style.css?v=9" />
+<link rel="stylesheet" href="tailwind.css?v=14" />
 <meta name="robots" content="noindex, nofollow" />
 </head>
 <body class="min-h-screen bg-brand-bg text-brand-charcoal font-body">
@@ -65,6 +65,7 @@
         <button type="button" data-goto="kanban" data-nav="kanban" class="nav-item">Kanban</button>
         <button type="button" data-goto="timesheet" data-nav="timesheet" class="nav-item">Timesheet</button>
         <button type="button" data-goto="processos" data-nav="processos" class="nav-item">Processos e casos</button>
+        <button type="button" data-goto="relatorios" data-nav="relatorios" class="nav-item">Relatórios</button>
         <span class="flex-1"></span>
         <div class="relative">
           <button type="button" id="nav-office-btn" data-nav="office" class="nav-item" aria-haspopup="true" aria-expanded="false">Escritório <span aria-hidden="true">▾</span></button>
@@ -551,6 +552,12 @@
         <div id="ts-root"></div>
       </section>
 
+      <!-- PAINEL: RELATÓRIOS (horas e produtividade) -->
+      <section id="panel-relatorios" class="tab-panel hidden">
+        <h2 class="font-heading text-lg font-semibold mb-4 text-brand-navy">Relatórios</h2>
+        <div id="rel-root"></div>
+      </section>
+
       <!-- PAINEL: FINANCEIRO (somente administradores) -->
       <section id="panel-financeiro" class="tab-panel hidden">
         <div id="fin-root" class="mt-3 ml-[calc(50%-min(48vw,750px))] w-[min(96vw,1500px)]"></div>
@@ -707,9 +714,10 @@
   </div>
 
   <script src="config.js"></script>
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
   <script src="comercial.js?v=1"></script>
   <script src="financeiro.js?v=12"></script>
   <script src="processos.js?v=19"></script>
+  <script src="relatorios.js?v=1"></script>
 </body>
 </html>
