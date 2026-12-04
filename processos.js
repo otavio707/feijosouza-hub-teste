@@ -1866,7 +1866,7 @@
   // --------------------------------------------------------------------------
 
   const WEEKDAYS = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
-  const md = { filter: null, acts: [], procs: new Map(), minutes: 0, loaded: false, token: 0, picker: null };
+  const md = { filter: null, acts: [], procs: new Map(), minutes: 0, loaded: false, token: 0, picker: null, cites: [], citeActs: new Map(), citeProcs: new Map() };
 
   function dueLabel(iso) {
     const d = daysUntil(iso);
@@ -1896,6 +1896,49 @@
     return out;
   }
 
+  // Comentários recentes (14 dias) em que alguém citou a pessoa; falha aqui nunca derruba o "Meu dia".
+  async function loadCitations(uid) {
+    md.cites = [];
+    md.citeActs = new Map();
+    md.citeProcs = new Map();
+    try {
+      await ensurePeople().catch(() => {});
+      const since = new Date(Date.now() - 14 * 86400000).toISOString();
+      const { data, error } = await db.from("activity_comments").select("id,activity_id,author_id,body,created_at").contains("mentions", [uid]).neq("author_id", uid).gte("created_at", since).order("created_at", { ascending: false }).limit(8);
+      if (error) throw error;
+      const rows = data || [];
+      if (!rows.length) return;
+      const ids = [...new Set(rows.map((c) => c.activity_id))];
+      const acts = await db.from("process_activities").select("*").in("id", ids);
+      if (acts.error) throw acts.error;
+      (acts.data || []).forEach((a) => md.citeActs.set(a.id, a));
+      md.citeProcs = await procTitles((acts.data || []).map((a) => a.process_id));
+      md.cites = rows.filter((c) => md.citeActs.has(c.activity_id));
+    } catch (e) {
+      console.warn("Citações:", e);
+      md.cites = [];
+    }
+  }
+
+  function citationsHtml() {
+    const items = md.cites.length
+      ? md.cites.map((c) => {
+          const a = md.citeActs.get(c.activity_id);
+          const who = personName(c.author_id) || "Alguém";
+          const p = md.citeProcs.get(a.process_id);
+          const text = String(c.body).replace(/\s+/g, " ");
+          return `<li class="py-2.5 border-t border-slate-100 first:border-t-0 cursor-pointer" data-md-cite="${esc(a.id)}">
+            <p class="text-xs text-brand-slate"><b class="text-brand-navy">${esc(who)}</b> · ${esc(fmtWhen(c.created_at))}</p>
+            <p class="text-sm text-brand-navy break-words">${esc(text.length > 110 ? text.slice(0, 110) + "…" : text)}</p>
+            <p class="text-xs text-brand-slate truncate">${esc(a.title)}${p?.title ? " · " + esc(p.title) : ""}</p></li>`;
+        }).join("")
+      : `<li class="text-sm text-brand-slate">Ninguém citou você nos últimos 14 dias.</li>`;
+    return `<div class="card">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Citações para você</h3>
+          <ul>${items}</ul>
+        </div>`;
+  }
+
   async function loadMeuDia() {
     const uid = currentUser?.id;
     await tsEnsureRef().catch(() => {});
@@ -1912,6 +1955,7 @@
     if (ts.error) throw ts.error;
     md.acts = acts.sort(actCmp);
     md.procs = await procTitles(acts.map((a) => a.process_id));
+    await loadCitations(uid);
     md.minutes = (ts.data || []).reduce((n, r) => n + (r.minutes || 0), 0);
     md.todayMin = (ts.data || []).filter((r) => r.work_date === todayISO()).reduce((n, r) => n + (r.minutes || 0), 0);
     md.loaded = true;
@@ -2002,9 +2046,12 @@
           <div class="flex flex-wrap gap-1 mb-2">${chipHtml}</div>
           <ul>${list.length ? list.map(mdRow).join("") : `<li class="py-6 text-sm text-brand-slate text-center">${empty}</li>`}</ul>
         </div>
-        <div class="card">
-          <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Audiências da semana</h3>
-          <ul>${hearingHtml}</ul>
+        <div class="space-y-4">
+          <div class="card">
+            <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Audiências da semana</h3>
+            <ul>${hearingHtml}</ul>
+          </div>
+          ${citationsHtml()}
         </div>
       </div>`;
   }
@@ -2157,6 +2204,13 @@
       if (done) return void completeFromHome(Number(done.dataset.mdDone));
       const add = t.closest("[data-md-add]");
       if (add) return void (add.dataset.mdAdd === "ts" ? openTsModal() : openPicker(add.dataset.mdAdd));
+      const cite = t.closest("[data-md-cite]");
+      if (cite) {
+        const a = md.citeActs.get(Number(cite.dataset.mdCite));
+        if (!a) return;
+        const p = md.citeProcs.get(a.process_id);
+        return void ensurePeople().catch(() => {}).then(() => openActDetails(a, { ctx: "agenda", after: () => renderMeuDia(), backTo: "home", procTitle: p?.title || a.context_label || "", toggle: null, getAct: () => a }));
+      }
       const op = t.closest("[data-md-open]");
       if (op) {
         const a = md.acts.find((x) => x.id === Number(op.dataset.mdOpen));
