@@ -30,7 +30,7 @@
       date: "Data", description: "Descrição", service: "Serviço", all: "Todos", allF: "Todas", noClient: "Sem cliente", noProc: "Sem processo (avulso)", others: "Outros",
       groupedBy: "Agrupado por", filters: "Filtros", details: "Lançamentos", noData: "Nenhum lançamento neste período.", unit: "Horas",
       goalDays: "Dias que bateram a meta", avg: "Média por dia útil", validDays: "Dias úteis", goal: "Meta diária", done: "Concluídas", onTime: "No prazo", late: "Fora do prazo",
-      overdue: "Atrasadas hoje", open: "Em aberto", noPerson: "Sem responsável", prodNote: "Atividades contadas pelo responsável. “No prazo” = concluída até a data de vencimento.",
+      overdue: "Atrasadas hoje", open: "Em aberto", noPerson: "Sem responsável", prodNote: "Atividades contadas pelo responsável. “No prazo” = concluída até a data de vencimento. As concluídas importadas do histórico do Astrea não trazem vencimento nem responsável: aparecem em “Sem responsável” e não entram em no prazo/fora do prazo.",
       descNote: "Descrições dos serviços exibidas como foram lançadas.", billablePct: "% cobrável", loggedOnly: "Horas lançadas no período.",
       statuses: { lancado: "Lançado", faturado: "Faturado", faturado_recebido: "Faturado e recebido" },
     },
@@ -41,7 +41,7 @@
       date: "Date", description: "Description", service: "Service", all: "All", allF: "All", noClient: "No client", noProc: "No case (standalone)", others: "Others",
       groupedBy: "Grouped by", filters: "Filters", details: "Time entries", noData: "No time entries in this period.", unit: "Hours",
       goalDays: "Days meeting the daily goal", avg: "Average per business day", validDays: "Business days", goal: "Daily goal", done: "Completed", onTime: "On time", late: "Late",
-      overdue: "Overdue today", open: "Open", noPerson: "Unassigned", prodNote: "Tasks are counted by the person responsible. “On time” = completed on or before the due date.",
+      overdue: "Overdue today", open: "Open", noPerson: "Unassigned", prodNote: "Tasks are counted by the person responsible. “On time” = completed on or before the due date. Completed tasks imported from the Astrea history have no due date or owner: they appear under “Unassigned” and are not counted as on time or late.",
       descNote: "Service descriptions are shown as originally entered.", billablePct: "% billable", loggedOnly: "Hours logged in the period.",
       statuses: { lancado: "Logged", faturado: "Invoiced", faturado_recebido: "Invoiced and paid" },
     },
@@ -112,7 +112,7 @@
         db.from("timesheet_holidays").select("date").gte("date", from).lte("date", to),
         sb.from("vacations").select("user_id,start_date,end_date").eq("status", "approved").lte("start_date", to).gte("end_date", from),
         fetchAll(() => {
-          let q = db.from("process_activities").select("id,responsible_id,responsible_label,status,due_date,completed_at,kind").eq("status", "concluida").gte("completed_at", from + "T00:00:00").lt("completed_at", nextDay + "T00:00:00").order("id");
+          let q = db.from("process_activities").select("id,responsible_id,responsible_label,status,due_date,completed_at,kind,tags").eq("status", "concluida").gte("completed_at", from + "T00:00:00").lt("completed_at", nextDay + "T00:00:00").order("id");
           if (!isAdmin()) q = q.eq("responsible_id", me);
           return q;
         }),
@@ -250,7 +250,10 @@
       const hrs = rep.rows.filter((x) => x.user_id === r.id);
       const acts = rep.acts.filter((a) => (r.id ? a.responsible_id === r.id : !a.responsible_id));
       const done = acts.filter((a) => a.status === "concluida");
-      const onTime = done.filter((a) => a.due_date && toISODate(new Date(a.completed_at)) <= a.due_date).length;
+      // Concluídas importadas do histórico do Astrea não têm vencimento real: contam como concluídas, mas ficam fora de "no prazo/fora do prazo".
+      const isHist = (a) => Array.isArray(a.tags) && a.tags.includes("historico-astrea");
+      const doneDue = done.filter((a) => !isHist(a));
+      const onTime = doneDue.filter((a) => a.due_date && toISODate(new Date(a.completed_at)) <= a.due_date).length;
       const open = acts.filter((a) => a.status !== "concluida");
       const overdue = open.filter((a) => a.due_date && a.due_date < t).length;
       const min = hrs.reduce((n, x) => n + x.minutes, 0);
@@ -264,7 +267,7 @@
         met = days.filter((d) => (perDay.get(d) || 0) >= goal).length;
       }
       if (!r.id && !done.length && !open.length) continue; // linha "sem responsável" só se houver atividade
-      out.push({ ...r, noGoal: !!r.person && rep.exempt.has(r.id), min, bill, goal, days: days.length, met, avg: days.length ? min / days.length : 0, done: done.length, onTime, late: done.length - onTime, overdue, open: open.length });
+      out.push({ ...r, noGoal: !!r.person && rep.exempt.has(r.id), min, bill, goal, days: days.length, met, avg: days.length ? min / days.length : 0, done: done.length, onTime, late: doneDue.length - onTime, overdue, open: open.length });
     }
     return out.sort((a, b) => (a.id === null) - (b.id === null) || b.min - a.min);
   }

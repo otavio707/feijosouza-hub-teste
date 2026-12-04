@@ -681,7 +681,7 @@
             <p class="text-xs text-brand-slate">${a.location ? esc(a.location) + " · " : ""}${a.status === "em_andamento" ? "Em andamento" : ""}${a.notes ? ` ${esc(clip(a.notes, 120))}` : ""}</p>
           </button>
           <div class="text-right text-xs whitespace-nowrap">
-            <p class="${a.status === "concluida" ? "text-brand-slate" : dueClass(a.due_date)}">${esc(dueText(a))}</p>
+            <p class="${a.status === "concluida" ? "text-brand-slate" : dueClass(a.due_date)}">${esc(a.status === "concluida" && Array.isArray(a.tags) && a.tags.includes("historico-astrea") ? "concluída em " + formatDateBR(a.due_date) : dueText(a))}</p>
             <p class="text-brand-slate">${esc(personName(a.responsible_id) || "Sem responsável")}</p>
           </div>
         </li>`).join("")
