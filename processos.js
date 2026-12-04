@@ -1984,7 +1984,7 @@
       ? h.ann.map((a) => `<div class="mb-2 last:mb-0"><p class="text-sm font-medium text-brand-navy break-words">${esc(a.title)}</p><p class="text-xs text-brand-slate break-words">${esc(String(a.body || "").replace(/\s+/g, " ").slice(0, 90))}${String(a.body || "").length > 90 ? "…" : ""} · ${esc(formatDateBR(String(a.created_at).slice(0, 10)).slice(0, 5))}</p></div>`).join("")
       : none("Nenhum aviso publicado.");
     return `<div class="card mt-4">
-        <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">No escritório hoje</h3>
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">Resumo do Hub</h3>
         <div class="grid sm:grid-cols-3 gap-5">${col("Home office hoje", hoBody)}${col("Férias", vacBody)}${col("Avisos", annBody)}</div>
       </div>`;
   }
