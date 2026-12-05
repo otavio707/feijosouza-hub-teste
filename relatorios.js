@@ -59,7 +59,7 @@
   const rep = {
     tab: "horas", from: m0, to: m1, who: "all", client: "", type: "", status: "", group: "client", cross: "", metric: "hours", shown: 100,
     lang: "pt", incDetails: true, incValues: true, incPerson: true,
-    people: [], types: [], goals: { advogado: 360, estagiario: 270 }, exempt: new Set(), refLoaded: false,
+    people: [], types: [], folders: new Map(), goals: { advogado: 360, estagiario: 270 }, exempt: new Set(), refLoaded: false,
     rows: [], procs: new Map(), holidays: new Set(), vacs: [], acts: [], loaded: false, loading: false, token: 0, wired: false, preview: null, err: "",
   };
 
@@ -77,16 +77,18 @@
 
   async function loadRef() {
     if (rep.refLoaded) return;
-    const [people, types, goals, exempt] = await Promise.all([
+    const [people, types, goals, exempt, folders] = await Promise.all([
       sb.from("profiles").select("id,full_name,is_intern,left_at").order("full_name"),
-      db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position").order("position"),
+      db.from("timesheet_types").select("id,name,hourly_rate,billable,active,position,folder_id").order("position"),
       db.from("timesheet_goals").select("role,daily_minutes"),
       db.from("timesheet_exempt").select("user_id"),
+      fetchAll(() => db.from("folders").select("id,name").order("id")),
     ]);
     if (people.error) throw people.error;
     if (types.error) throw types.error;
     rep.people = people.data || [];
     rep.types = types.data || [];
+    rep.folders = new Map((folders || []).map((f) => [String(f.id), f.name]));
     for (const g of goals.data || []) rep.goals[g.role] = g.daily_minutes;
     rep.exempt = new Set((exempt.data || []).map((r) => r.user_id));
     rep.refLoaded = true;
@@ -127,7 +129,7 @@
       const ids = [...new Set(rows.map((r) => r.process_id).filter((x) => x != null))];
       const procs = new Map();
       for (let i = 0; i < ids.length; i += 150) {
-        const { data, error } = await db.from("processes").select("id,title,client_name,cnj_number").in("id", ids.slice(i, i + 150));
+        const { data, error } = await db.from("processes").select("id,title,client_name,cnj_number,folder_id").in("id", ids.slice(i, i + 150));
         if (error) throw error;
         (data || []).forEach((p) => procs.set(p.id, p));
       }
@@ -147,7 +149,15 @@
   // ---- cálculos ----------------------------------------------------------------
   const typeOf = (id) => rep.types.find((t) => t.id === id);
   const personName = (id) => rep.people.find((p) => p.id === id)?.full_name || "—";
-  const clientOf = (r) => (r.process_id ? rep.procs.get(r.process_id)?.client_name : r.context_label) || "";
+  // Mesma regra do Fechamento: pasta do contrato (tipo), senão pasta do processo, senão cliente, senão rótulo do avulso.
+  const clientOf = (r) => {
+    const fn = (id) => rep.folders.get(String(id)) || "";
+    const ty = typeOf(r.type_id);
+    if (ty && ty.folder_id != null && fn(ty.folder_id)) return fn(ty.folder_id);
+    const p = r.process_id ? rep.procs.get(r.process_id) : null;
+    if (p && p.folder_id != null && fn(p.folder_id)) return fn(p.folder_id);
+    return (p ? p.client_name : r.context_label) || "";
+  };
   const procOf = (r) => (r.process_id ? rep.procs.get(r.process_id)?.title || "—" : "");
   const tName = (id, lang) => { const n = typeOf(id)?.name || "—"; return lang === "en" ? TYPE_EN[n] || n : n; };
 

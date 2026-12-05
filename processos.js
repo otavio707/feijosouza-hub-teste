@@ -753,13 +753,22 @@
 
   function historyListHtml(d) {
     const q = st.hQ.trim().toLowerCase();
-    const all = d.history.filter((h) => (!st.hKind || h.kind === st.hKind) && (!q || `${h.body || ""} ${h.degree || ""}`.toLowerCase().includes(q)));
+    const filt = d.history.filter((h) => (!st.hKind || h.kind === st.hKind) && (!q || `${h.body || ""} ${h.degree || ""}`.toLowerCase().includes(q)));
+    // Lançamentos idênticos (mesma data, tipo, grau e texto) aparecem uma vez só, com "×N".
+    const seen = new Map();
+    const all = [];
+    for (const h of filt) {
+      const key = [h.occurred_on, h.kind, h.degree || "", (h.body || "").trim()].join("\u0001");
+      const g = seen.get(key);
+      if (g) g.n += 1;
+      else { const e = { ...h, n: 1 }; seen.set(key, e); all.push(e); }
+    }
     const shown = all.slice(0, st.hShown);
     const items = shown.length
       ? shown.map((h) => {
           const mine = h.created_by === currentUser?.id || isAdmin();
           return `<li class="border-t border-slate-100 py-3 first:border-t-0">
-            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}${h.degree ? ` · ${esc(h.degree)}` : ""}
+            <p class="text-xs text-brand-slate">${esc(formatDateBR(h.occurred_on))} · ${esc(HIST_KINDS[h.kind] || "Andamento")}${h.created_by ? ` · ${esc(personName(h.created_by))}` : ""}${h.degree ? ` · ${esc(h.degree)}` : ""}${h.n > 1 ? ` · <span class="font-medium text-brand-navy" title="Lançamento repetido ${h.n} vezes no Astrea">×${h.n}</span>` : ""}
               ${mine ? `<button type="button" data-proc-del-h="${h.id}" class="ml-2 underline">Apagar</button>` : ""}</p>
             <p class="text-sm text-brand-navy whitespace-pre-wrap">${esc(h.body)}</p></li>`;
         }).join("")
