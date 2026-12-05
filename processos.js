@@ -2881,7 +2881,7 @@
   const AG_PERIOD = { next30: "Atrasadas e próximos 30 dias", today: "Hoje", week: "Esta semana", month: "Este mês", all: "Todas as datas", custom: "Escolher datas…" };
   const AG_VIEWS = { list: "Em lista", day: "Por dia", week: "Por semana", month: "Por mês" };
   const ag = {
-    view: "list", anchor: todayISO(), attrib: "resp", people: undefined, kinds: new Set(), status: "open", tag: "", q: "",
+    view: "month", anchor: todayISO(), attrib: "resp", people: undefined, kinds: new Set(), status: "open", tag: "", q: "",
     period: "next30", from: "", to: "", acts: [], procs: new Map(), summary: null, sumOpen: null, sumActs: [], sumLoaded: false, sumShown: 50, selDay: null, loaded: false, token: 0, wired: false, pop: null, shown: 150,
   };
 
@@ -3067,9 +3067,42 @@
     return html + (cut ? `<div class="text-center"><button type="button" data-ag-more="1" class="px-4 py-2 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Mostrar mais</button></div>` : "");
   }
 
+  function agWho(a) {
+    if (a.responsible_id) return initials(personName(a.responsible_id));
+    return a.responsible_label ? String(a.responsible_label).trim().slice(0, 2).toUpperCase() : "";
+  }
+
   function agChip(a) {
     const t = timeOf(a);
-    return `<button type="button" data-ag-open="${a.id}" class="ag-chip ag-k-${a.kind} ${a.status === "concluida" || a.status === "cancelada" ? "is-done" : ""}" title="${esc(a.title)}">${t ? `<b>${esc(t)}</b> ` : ""}<span>${esc(clip(a.title, 70))}</span></button>`;
+    const who = agWho(a);
+    return `<button type="button" data-ag-open="${a.id}" class="ag-chip ag-k-${a.kind} ${a.status === "concluida" || a.status === "cancelada" ? "is-done" : ""}" title="${esc(a.title)}">${t ? `<b>${esc(t)}</b> ` : ""}<span>${who ? esc(who) + " - " : ""}${esc(clip(a.title, 70))}</span></button>`;
+  }
+
+  // Linha do painel do dia: mostra a atividade inteira (título, processo, responsável, observação e etiquetas).
+  function agRowFull(a) {
+    const p = ag.procs.get(a.process_id);
+    const done = a.status === "concluida";
+    const canc = a.status === "cancelada";
+    const t = timeOf(a);
+    const when = t ? t + (a.end_time ? "–" + String(a.end_time).slice(0, 5) : "") : "Dia todo";
+    const span = a.end_date && a.end_date > a.due_date ? ` · até ${shortDate(a.end_date)}` : "";
+    const proc = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || "Sem processo";
+    const resp = a.responsible_id ? personName(a.responsible_id) : a.responsible_label || "";
+    const others = (a.participants || []).filter((id) => id && id !== a.responsible_id).map((id) => personName(id)).filter(Boolean);
+    const who = [resp ? `Responsável: ${resp}` : "", others.length ? `Envolvidos: ${others.join(", ")}` : ""].filter(Boolean).join(" · ");
+    const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
+    const tags = (a.tags || []).map((x) => `<span class="ag-tag">${esc(x)}</span>`).join(" ");
+    return `<li class="ag-row ag-full ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}">
+      <button type="button" data-ag-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" ${canc ? "disabled" : ""} aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${canc ? "Cancelada" : done ? "Concluída. Clique para reabrir" : "Marcar como concluída"}"></button>
+      <div class="min-w-0">
+        <p class="text-xs text-brand-slate">${actBadge(a.kind)} ${esc(when + span)} ${prio}${canc ? ` <span class="ag-tag">Cancelada</span>` : ""}${done ? ` <span class="ag-tag ag-tag-done">Concluída</span>` : ""}</p>
+        <p class="ag-full-title text-sm font-medium text-brand-navy ${canc || done ? "line-through" : ""}">${esc(a.title)}</p>
+        <p class="ag-full-sub text-xs text-brand-slate">${esc(proc)}</p>
+        ${who ? `<p class="text-xs text-brand-slate mt-0.5">${esc(who)}</p>` : ""}
+        ${a.notes ? `<p class="ag-full-notes text-xs text-brand-navy mt-1">${esc(a.notes)}</p>` : ""}
+        ${tags ? `<p class="mt-1">${tags}</p>` : ""}
+      </div>
+    </li>`;
   }
 
   const onDay = (a, d) => a.due_date <= d && actLast(a) >= d;
@@ -3095,12 +3128,12 @@
     let cells = "";
     for (let d = from; d <= to; d = isoAdd(d, 1)) {
       const list = acts.filter((a) => onDay(a, d)).sort(dayCmp);
-      const shownList = list.slice(0, 3);
+      const shownList = list.slice(0, 4);
       const more = list.length - shownList.length;
       cells += `<div class="ag-cell ${d.slice(0, 7) !== cur ? "is-out" : ""} ${d === t ? "is-today" : ""} ${d === ag.selDay ? "is-sel" : ""}" data-ag-day="${d}">
         <button type="button" data-ag-day="${d}" class="ag-num">${Number(d.slice(8))}</button>
         ${shownList.map(agChip).join("")}
-        ${more > 0 ? `<button type="button" data-ag-day="${d}" class="ag-more">+${more} mais</button>` : ""}</div>`;
+        ${more > 0 ? `<button type="button" data-ag-day="${d}" class="ag-more">mais ${more}</button>` : ""}</div>`;
     }
     return `<div class="ag-month">${head}${cells}</div>`;
   }
@@ -3203,7 +3236,7 @@
         <h3 class="font-heading font-semibold text-brand-navy">${esc(long.charAt(0).toUpperCase() + long.slice(1))}</h3></div>
         <button type="button" data-ag-new-day="${d}" class="btn-primary !px-3 !py-1.5 text-xs whitespace-nowrap">+ Nova</button>
       </div>
-      ${list.length ? `<ul>${list.map((a) => agRow(a, true)).join("")}</ul>` : `<p class="text-sm text-brand-slate py-4 text-center">Nada neste dia.</p>`}
+      ${list.length ? `<ul>${list.map(agRowFull).join("")}</ul>` : `<p class="text-sm text-brand-slate py-4 text-center">Nada neste dia.</p>`}
     </aside>`;
   }
 
@@ -3221,7 +3254,7 @@
     const count = `<p class="text-xs text-brand-slate mb-2">${acts.length} ${acts.length === 1 ? "atividade" : "atividades"}</p>`;
     if (ag.view === "week" || ag.view === "month") {
       agEnsureSel();
-      return count + `<div class="grid lg:grid-cols-[minmax(0,1fr)_19rem] gap-4 items-start"><div>${ag.view === "week" ? agWeekHtml(acts) : agMonthHtml(acts)}</div>${agDayPanelHtml(acts)}</div>`;
+      return count + `<div class="grid lg:grid-cols-[minmax(0,1fr)_24rem] gap-4 items-start"><div>${ag.view === "week" ? agWeekHtml(acts) : agMonthHtml(acts)}</div>${agDayPanelHtml(acts)}</div>`;
     }
     return count + agListHtml(acts, { single: ag.view === "day" });
   }
