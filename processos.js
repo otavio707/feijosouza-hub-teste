@@ -2048,6 +2048,16 @@
     </li>`;
   }
 
+
+  // Conta prazos, tarefas e audiências de uma lista (cartões do "Meu dia")
+  function mdKinds(arr) {
+    const n = (k) => arr.filter((a) => a.kind === k).length;
+    const f = (v, one, many) => `${v} ${v === 1 ? one : many}`;
+    const parts = [f(n("prazo"), "prazo", "prazos"), f(n("tarefa"), "tarefa", "tarefas"), f(n("audiencia"), "audiência", "audiências")];
+    if (n("evento")) parts.push(f(n("evento"), "evento", "eventos"));
+    return parts.join(" · ");
+  }
+
   function meuDiaHtml() {
     const b = mdBuckets(false);
     const L = mdBuckets(true);
@@ -2075,9 +2085,9 @@
         <div class="flex flex-wrap gap-2">${quick}</div>
       </div>
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-4">
-        <div class="stat-card ${b.late.length ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${b.late.length}</p><p class="stat-sub">${b.late.length ? "resolver primeiro" : "tudo em dia"}</p></div>
-        <div class="stat-card"><p class="stat-label">Hoje</p><p class="stat-value">${b.today.length}</p><p class="stat-sub">${b.today.filter((a) => a.kind === "prazo").length} prazo(s)</p></div>
-        <div class="stat-card"><p class="stat-label">Próximos 7 dias</p><p class="stat-value">${b.week.length}</p><p class="stat-sub">${b.week.filter((a) => a.kind === "audiencia").length} audiência(s)</p></div>
+        <div class="stat-card ${b.late.length ? "md-late" : ""}"><p class="stat-label">Atrasadas</p><p class="stat-value">${b.late.length}</p><p class="stat-sub">${b.late.length ? esc(mdKinds(b.late)) : "tudo em dia"}</p></div>
+        <div class="stat-card"><p class="stat-label">Hoje</p><p class="stat-value">${b.today.length}</p><p class="stat-sub">${esc(mdKinds(b.today))}</p></div>
+        <div class="stat-card"><p class="stat-label">Próximos 7 dias</p><p class="stat-value">${b.week.length}</p><p class="stat-sub">${esc(mdKinds(b.week))}</p></div>
         <div class="stat-card"><p class="stat-label">Horas na semana</p><p class="stat-value">${esc(fmtMin(md.minutes))}</p><p class="stat-sub">${esc(mdGoalText())}</p></div>
       </div>
       <div class="grid lg:grid-cols-3 gap-4 items-start">
