@@ -3421,7 +3421,7 @@
 
   const KB_COLS = AG_COLS;
   const KB_DONE_DAYS = 7;
-  const kb = { boards: [], cols: [], colsLoaded: false, board: null, acts: [], loaded: false, token: 0, wired: false, person: "", kind: "", q: "", drag: null };
+  const kb = { boards: [], cols: [], colsLoaded: false, board: null, acts: [], loaded: false, token: 0, wired: false, person: "", kind: "", q: "", drag: null, newOpen: false, newBusy: false, newErr: "" };
 
   async function kbEnsureCols(force) {
     if (kb.colsLoaded && !force) return;
@@ -3540,12 +3540,58 @@
     const tabs = kb.boards.map((b) => `<button type="button" data-kb-board="${esc(b.id)}" class="md-chip ${b.id === kb.board ? "is-on" : ""}">${esc(b.name)}</button>`).join("");
     const people = st.people.map((p) => `<option value="${esc(p.id)}" ${kb.person === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
     const kinds = Object.entries(ACT_KINDS).map(([k, v]) => `<option value="${k}" ${kb.kind === k ? "selected" : ""}>${esc(v.label)}</option>`).join("");
+    const newForm = kb.newOpen ? `<div class="card mb-3">
+      <p class="text-sm font-medium text-brand-navy mb-2">Novo quadro Kanban</p>
+      <div class="grid sm:grid-cols-[14rem_1fr] gap-3">
+        <label class="text-xs text-brand-slate">Nome do quadro<input id="kb-nb-name" type="text" maxlength="60" class="${INPUT} mt-1" placeholder="Ex.: Contratos" autocomplete="off" /></label>
+        <label class="text-xs text-brand-slate">Colunas, separadas por vírgula (a última é a de concluído)<input id="kb-nb-cols" type="text" maxlength="400" class="${INPUT} mt-1" value="Backlog, A Fazer, Fazendo, Revisão, Concluído" autocomplete="off" /></label>
+      </div>
+      ${kb.newErr ? `<p class="text-sm text-rose-700 mt-2">${esc(kb.newErr)}</p>` : ""}
+      <div class="mt-3 flex gap-2"><button type="button" data-kb-create="1" class="btn-primary" ${kb.newBusy ? "disabled" : ""}>${kb.newBusy ? "Criando…" : "Criar quadro"}</button><button type="button" data-kb-newcancel="1" class="px-4 py-2 text-sm rounded-full border border-slate-200 bg-white hover:bg-slate-100">Cancelar</button></div>
+    </div>` : "";
     return `<div class="flex flex-wrap items-center gap-2 mb-3">
-      <div class="flex gap-2">${tabs}</div>
+      <div class="flex gap-2">${tabs}<button type="button" data-kb-newboard="1" class="md-chip" title="Criar outro quadro Kanban">+ Novo quadro</button></div>
       <select id="kb-person" class="ag-filter" aria-label="Pessoa"><option value="">Todas as pessoas</option><option value="me" ${kb.person === "me" ? "selected" : ""}>Eu</option>${people}<option value="none" ${kb.person === "none" ? "selected" : ""}>Sem responsável</option></select>
       <select id="kb-kind" class="ag-filter" aria-label="Tipo"><option value="">Todos os tipos</option>${kinds}</select>
       <input id="kb-q" type="search" value="${esc(kb.q)}" placeholder="Buscar" class="${INPUT} !w-44 !rounded-full" autocomplete="off" />
-    </div>`;
+    </div>${newForm}`;
+  }
+
+  const kbSlug = (t) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "quadro";
+
+  async function kbCreateBoard() {
+    const name = ($("kb-nb-name")?.value || "").replace(/\s+/g, " ").trim();
+    const cols = [...new Set(($("kb-nb-cols")?.value || "").split(",").map((x) => x.replace(/\s+/g, " ").trim()).filter(Boolean))];
+    kb.newErr = "";
+    if (!name) kb.newErr = "Dê um nome ao quadro.";
+    else if (kb.boards.some((b) => nameKey(b.name) === nameKey(name))) kb.newErr = "Já existe um quadro com esse nome.";
+    else if (cols.length < 2) kb.newErr = "Informe pelo menos duas colunas (por exemplo: A Fazer, Concluído).";
+    if (kb.newErr) return kbPaintToolbar();
+    kb.newBusy = true;
+    kbPaintToolbar();
+    let boardId = null;
+    try {
+      let slug = kbSlug(name);
+      if (kb.boards.some((b) => b.slug === slug)) slug += "-" + Date.now().toString(36).slice(-4);
+      const pos = kb.boards.reduce((m, b) => Math.max(m, b.position || 0), 0) + 1;
+      const b = await db.from("kanban_boards").insert({ slug, name, position: pos }).select("id,slug").single();
+      if (b.error) throw b.error;
+      boardId = b.data.id;
+      const c = await db.from("kanban_columns").insert(cols.map((n, i) => ({ board_id: boardId, name: n, position: i + 1, is_done: i === cols.length - 1 })));
+      if (c.error) throw c.error;
+      kb.newOpen = false;
+      kb.newBusy = false;
+      await kbEnsureCols(true);
+      kb.board = boardId;
+      try { localStorage.setItem("hub-kanban-board", b.data.slug); } catch (err) { /* sem armazenamento: segue */ }
+      flash(`Quadro "${name}" criado.`);
+      await kbReload();
+    } catch (e) {
+      if (boardId) { try { await db.from("kanban_boards").delete().eq("id", boardId); } catch (err) { /* segue */ } }
+      kb.newBusy = false;
+      kb.newErr = "Não foi possível criar o quadro: " + (e.message || e);
+      kbPaintToolbar();
+    }
   }
 
   function kbPaintToolbar() { const el = $("kb-toolbar"); if (el) el.innerHTML = kbToolbarHtml(); }
@@ -3645,6 +3691,9 @@
   function wireKanban(root) {
     root.addEventListener("click", (e) => {
       const t = e.target;
+      if (t.closest("[data-kb-newboard]")) { kb.newOpen = !kb.newOpen; kb.newErr = ""; return kbPaintToolbar(); }
+      if (t.closest("[data-kb-newcancel]")) { kb.newOpen = false; kb.newErr = ""; return kbPaintToolbar(); }
+      if (t.closest("[data-kb-create]")) return void kbCreateBoard();
       const bd = t.closest("[data-kb-board]");
       if (bd) {
         kb.board = bd.dataset.kbBoard;
