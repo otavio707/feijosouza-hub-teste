@@ -53,8 +53,19 @@
     return d.toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
   }
   const oneLine = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  // O texto do DJEN muitas vezes vem como HTML. Converte para texto puro (o DOMParser não executa nada).
+  function htmlToText(s) {
+    let t = String(s || "");
+    if (!/<[a-z!\/]/i.test(t)) return t;
+    t = t.replace(/<(script|style|head)[\s\S]*?<\/\1>/gi, "")
+      .replace(/<br\s*\/?>/gi, "\n")
+      .replace(/<\/(p|div|section|tr|li|h[1-6]|table)>/gi, "\n")
+      .replace(/<\/t[dh]>/gi, " ");
+    const doc = new DOMParser().parseFromString(t, "text/html");
+    return (doc.body.textContent || "").replace(/[ \t\f\v\u00a0]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
   const snippet = (s) => {
-    const t = oneLine(s);
+    const t = oneLine(htmlToText(s));
     return t.length > 320 ? t.slice(0, 320) + "…" : t;
   };
   function flash(text) {
@@ -199,7 +210,7 @@
         </div>
         ${link}
         <p class="pub-sub">${esc([r.organ, r.class_name].filter(Boolean).join(" · "))}</p>
-        ${open ? `<div class="pub-full">${esc(body || "(sem texto)")}</div>` : `<p class="pub-snip">${esc(snippet(r.body))}</p>`}
+        ${open ? `<div class="pub-full">${esc(htmlToText(body) || "(sem texto)")}</div>` : `<p class="pub-snip">${esc(snippet(r.body))}</p>`}
         ${r.status === "descartada" && r.discard_reason ? `<p class="pub-sub" style="margin-top:.35rem">Motivo: ${esc(r.discard_reason)}</p>` : ""}
         ${r.status === "tratada" && r.note ? `<p class="pub-sub" style="margin-top:.35rem">Observação: ${esc(r.note)}</p>` : ""}
         <div class="pub-actions">
