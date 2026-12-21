@@ -248,7 +248,7 @@
     if (st.error) list = `<p class="text-sm text-red-700">${esc(st.error)}</p>`;
     else if (st.loading && !st.rows.length) list = `<p class="text-sm text-brand-slate">Carregando…</p>`;
     else if (!st.rows.length) list = `<p class="text-sm text-brand-slate">Nenhuma publicação nesta lista.</p>`;
-    else list = st.rows.map(rowHtml).join("");
+    else list = st.rows.map((x) => rowHtml(x)).join("");
     const more = st.rows.length < st.total ? `<div style="text-align:center;margin:.75rem 0"><button type="button" class="btn-primary" data-pub-more>${st.loading ? "Carregando…" : `Ver mais (${st.total - st.rows.length})`}</button></div>` : "";
     const keepQ = document.activeElement && document.activeElement.id === "pub-q";
     const caret = keepQ ? document.activeElement.selectionStart : 0;
