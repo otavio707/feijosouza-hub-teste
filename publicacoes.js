@@ -16,7 +16,7 @@
   const norm = (s) => String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase();
 
   const STATUS = { nao_tratada: "Não tratadas", tratada: "Tratadas", descartada: "Descartadas" };
-  const STATUS_ONE = { nao_tratada: "Não tratada", tratada: "Tratada", descartada: "Descartada" };
+  const STATUS_ONE = { nao_tratada: "Não tratada", tratada: "Tratada", descartada: "Descartada", historico: "Histórico do processo" };
 
   const st = {
     tab: "nao_tratada",
@@ -263,7 +263,7 @@
     if (r.status === "nao_tratada") {
       acts += act("tratar", "Tratar") + act("descartar", "Descartar");
       if (!hasProc) acts += act("cadastrar", "Cadastrar processo");
-    } else {
+    } else if (r.status !== "historico") {
       acts += act("desfazer", "Desfazer");
       if (r.status === "tratada" && r.activity_id) acts += act("ver-ativ", "Ver atividade criada");
     }
@@ -280,7 +280,7 @@
         ${link}
         <p class="pub-sub">${esc([r.organ, r.class_name].filter(Boolean).join(" · "))}</p>
         ${open ? `<div class="pub-full">${esc(htmlToText(body) || "(sem texto)")}</div>` : `<p class="pub-snip">${esc(snippet(r.body))}</p>`}
-        ${r.status !== "nao_tratada" ? `<p class="pub-sub" style="margin-top:.35rem">${STATUS_ONE[r.status]} ${whoWhen(r)}${r.status === "descartada" && r.discard_reason ? ` · Motivo: ${esc(r.discard_reason)}` : ""}${r.status === "tratada" && r.note ? ` · Observação: ${esc(r.note)}` : ""}</p>` : ""}
+        ${r.status !== "nao_tratada" && r.status !== "historico" ? `<p class="pub-sub" style="margin-top:.35rem">${STATUS_ONE[r.status]} ${whoWhen(r)}${r.status === "descartada" && r.discard_reason ? ` · Motivo: ${esc(r.discard_reason)}` : ""}${r.status === "tratada" && r.note ? ` · Observação: ${esc(r.note)}` : ""}</p>` : ""}
         <div class="pub-actions">
           <button type="button" data-pub-toggle="${r.id}">${open ? "Recolher texto" : "Ver texto completo"}</button>
           ${p && !inProc ? `<button type="button" data-pub-open-proc="${p.id}">Abrir processo no Nemo</button>` : ""}
@@ -541,12 +541,27 @@
     btn.disabled = true;
     if (msg) msg.textContent = "Buscando…";
     try {
+      const start = new Date(Date.now() - 5000).toISOString();
       const r = await sb.functions.invoke("publications-sync", { body: { action: "process", cnj: dg } });
       if (r.error) throw r.error;
       const d = r.data || {};
       if (d.ok === false) throw new Error(d.error || "a busca não retornou");
       const n = d.created ?? d.new_count ?? d.inserted ?? 0;
-      flash(n ? `${n} publicação(ões) nova(s) encontrada(s).` : "Nenhuma publicação nova encontrada.");
+      // As antigas (mais de 14 dias, sem advogado ligado) viram "Histórico": ficam só dentro do processo, fora da fila.
+      const flt = dg.length >= 15 ? `process_id.eq.${p.id},process_number.eq.${dg}` : `process_id.eq.${p.id}`;
+      const cut = new Date(); cut.setDate(cut.getDate() - 14);
+      const cutISO = cut.toISOString().slice(0, 10);
+      const fresh = await sb.from("publications").select("id,available_on,all_lawyers:publication_lawyers(lawyer_id)").eq("status", "nao_tratada").gte("first_seen_at", start).or(flt);
+      if (fresh.error) throw fresh.error;
+      const old = (fresh.data || []).filter((x) => x.available_on < cutISO && !(x.all_lawyers || []).length).map((x) => x.id);
+      let kept = 0;
+      if (old.length) {
+        const up = await sb.from("publications").update({ status: "historico" }).in("id", old).select("id");
+        if (up.error) throw up.error;
+        kept = (up.data || []).length;
+      }
+      const recent = (fresh.data || []).length - old.length;
+      flash(n ? `${n} publicação(ões) encontrada(s): ${kept} no histórico do processo e ${recent} recente(s) na fila.` : "Nenhuma publicação nova encontrada.");
       await window.pubProcessLoad(p);
       refreshBadge();
     } catch (e) {
