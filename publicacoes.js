@@ -21,6 +21,9 @@
   const st = {
     tab: "nao_tratada",
     f: { lawyer: "", court: "", type: "", from: "", to: "", link: "", q: "" },
+    view: "todos", // todos | or (Otávio e Ricardo) | fel (Felipe)
+    sort: "data_desc",
+    viewCounts: { todos: 0, or: 0, fel: 0 },
     rows: [],
     total: 0,
     counts: { nao_tratada: 0, tratada: 0, descartada: 0 },
@@ -37,6 +40,45 @@
 
   // O estilo desta tela fica no style.css (a política de segurança do site não aceita <style> embutido).
   function injectStyle() {}
+
+  // ---- grupos de advogados (pelo primeiro nome) e ordenação ---------------------
+  const GROUPS = {
+    or: { label: "Otávio e Ricardo", test: (n) => /^(otavio|ricardo)\b/.test(norm(n)) },
+    fel: { label: "Felipe", test: (n) => /^felipe\b/.test(norm(n)) },
+  };
+  const groupIds = (g) => st.lawyers.filter((l) => GROUPS[g].test(l.name)).map((l) => l.id);
+  const needsJoin = () => !!st.f.lawyer || st.view !== "todos";
+  const SORTS = {
+    data_desc: "Data: mais nova primeiro",
+    data_asc: "Data: mais antiga primeiro",
+    tribunal: "Tribunal",
+    processo: "Número do processo",
+  };
+  function applySort(q) {
+    switch (st.sort) {
+      case "data_asc": return q.order("available_on", { ascending: true }).order("id", { ascending: true });
+      case "tribunal": return q.order("court", { ascending: true }).order("available_on", { ascending: false }).order("id", { ascending: false });
+      case "processo": return q.order("process_number", { ascending: true }).order("available_on", { ascending: false }).order("id", { ascending: false });
+      default: return q.order("available_on", { ascending: false }).order("id", { ascending: false });
+    }
+  }
+  async function ensureLawyers() {
+    if (st.lawyers.length) return;
+    const lw = await sb.from("pub_lawyers").select("id,name,oab_number,oab_uf,active").order("name");
+    st.lawyers = lw.data || [];
+  }
+  // Quantas "não tratadas" cada visão tem (não depende dos outros filtros).
+  async function countView(v) {
+    let q;
+    if (v === "todos") q = sb.from("publications").select("id", { count: "exact", head: true });
+    else {
+      const ids = groupIds(v);
+      if (!ids.length) return 0;
+      q = sb.from("publications").select("id,lawyers:publication_lawyers!inner(lawyer_id)", { count: "exact", head: true }).in("lawyers.lawyer_id", ids);
+    }
+    const r = await q.eq("status", "nao_tratada");
+    return r.error ? 0 : r.count || 0;
+  }
 
   // ---- formatadores -----------------------------------------------------------
   const digits = (s) => String(s || "").replace(/\D/g, "");
@@ -88,6 +130,10 @@
     const f = st.f;
     if (status) q = q.eq("status", status);
     if (f.lawyer) q = q.eq("lawyers.lawyer_id", Number(f.lawyer));
+    else if (st.view !== "todos") {
+      const ids = groupIds(st.view);
+      q = q.in("lawyers.lawyer_id", ids.length ? ids : [-1]);
+    }
     if (f.court) q = q.eq("court", f.court);
     if (f.type) q = q.eq("comm_type", f.type);
     if (f.from) q = q.gte("available_on", f.from);
@@ -117,9 +163,14 @@
     st.lastOk = ok.data && ok.data[0] ? ok.data[0].finished_at : null;
   }
 
+  async function fetchViewCounts() {
+    const [t, o, f] = await Promise.all([countView("todos"), countView("or"), countView("fel")]);
+    st.viewCounts = { todos: t, or: o, fel: f };
+  }
+
   async function fetchCounts() {
     const one = async (status) => {
-      let q = sb.from("publications").select(st.f.lawyer ? "id,lawyers:publication_lawyers!inner(lawyer_id)" : "id", { count: "exact", head: true });
+      let q = sb.from("publications").select(needsJoin() ? "id,lawyers:publication_lawyers!inner(lawyer_id)" : "id", { count: "exact", head: true });
       q = applyFilters(q, status);
       const r = await q;
       return r.error ? 0 : r.count || 0;
@@ -130,8 +181,8 @@
 
   async function fetchRows(append) {
     const from = append ? st.rows.length : 0;
-    let q = sb.from("publications").select(st.f.lawyer ? COLS : COLS_NOLAW, { count: "exact" });
-    q = applyFilters(q, st.tab).order("available_on", { ascending: false }).order("id", { ascending: false }).range(from, from + PAGE - 1);
+    let q = sb.from("publications").select(needsJoin() ? COLS : COLS_NOLAW, { count: "exact" });
+    q = applySort(applyFilters(q, st.tab)).range(from, from + PAGE - 1);
     const r = await q;
     if (r.error) throw r.error;
     st.rows = append ? st.rows.concat(r.data || []) : r.data || [];
@@ -144,7 +195,7 @@
     st.error = "";
     paint();
     try {
-      await Promise.all([fetchRows(append), append ? Promise.resolve() : fetchCounts()]);
+      await Promise.all([fetchRows(append), append ? Promise.resolve() : fetchCounts(), append ? Promise.resolve() : fetchViewCounts()]);
     } catch (e) {
       console.error("Publicações:", e);
       st.error = "Não consegui carregar as publicações. Tente de novo em instantes.";
@@ -159,12 +210,13 @@
   async function refreshBadge() {
     try {
       if (typeof currentUser === "undefined" || !currentUser) return;
-      const r = await sb.from("publications").select("id", { count: "exact", head: true }).eq("status", "nao_tratada");
-      if (r.error) return;
-      const n = r.count || 0;
+      await ensureLawyers();
+      const [t, o, f] = await Promise.all([countView("todos"), countView("or"), countView("fel")]);
+      const two = groupIds("or").length && groupIds("fel").length && o + f > 0;
       document.querySelectorAll("#pub-badge, #pub-badge-hub").forEach((el) => {
-        el.textContent = n > 999 ? "999+" : String(n);
-        el.classList.toggle("hidden", n === 0);
+        el.textContent = two ? `${o} | ${f}` : String(t > 999 ? "999+" : t);
+        el.title = two ? `Não tratadas — Otávio e Ricardo: ${o} · Felipe: ${f}` : "Publicações não tratadas";
+        el.classList.toggle("hidden", t === 0);
       });
     } catch (e) { /* contador é só um aviso */ }
   }
@@ -226,7 +278,7 @@
     const opt = (v, l, cur) => `<option value="${esc(v)}"${String(cur) === String(v) ? " selected" : ""}>${esc(l)}</option>`;
     return `
       <div class="pub-filters">
-        <div><label>Advogado</label><select class="${INPUT}" data-pub-f="lawyer">${opt("", "Todos", f.lawyer)}${st.lawyers.map((l) => opt(l.id, l.name, f.lawyer)).join("")}</select></div>
+        <div><label>Advogado</label><select class="${INPUT}" data-pub-f="lawyer">${opt("", "Todos", f.lawyer)}${st.lawyers.filter((l) => st.view === "todos" || GROUPS[st.view].test(l.name)).map((l) => opt(l.id, l.name, f.lawyer)).join("")}</select></div>
         <div><label>Tribunal</label><select class="${INPUT}" data-pub-f="court">${opt("", "Todos", f.court)}${st.courts.map((c) => opt(c, c, f.court)).join("")}</select></div>
         <div><label>Tipo</label><select class="${INPUT}" data-pub-f="type">${opt("", "Todos", f.type)}${st.types.map((c) => opt(c, c, f.type)).join("")}</select></div>
         <div><label>Processo no Nemo</label><select class="${INPUT}" data-pub-f="link">${opt("", "Todos", f.link)}${opt("com", "Já cadastrado", f.link)}${opt("sem", "Ainda não cadastrado", f.link)}</select></div>
@@ -236,6 +288,7 @@
       <div class="pub-bar">
         <input type="search" id="pub-q" class="${INPUT}" style="max-width:26rem" placeholder="Buscar por número do processo, órgão ou texto" value="${esc(f.q)}" />
         <button type="button" class="btn-primary" data-pub-search>Buscar</button>
+        <select class="${INPUT}" style="max-width:15rem" data-pub-sort title="Ordem da lista">${Object.entries(SORTS).map(([k, l]) => opt(k, l, st.sort)).join("")}</select>
         <button type="button" class="text-sm underline text-brand-slate" data-pub-clear>Limpar filtros</button>
       </div>`;
   }
@@ -243,6 +296,7 @@
   function paint() {
     const root = $("pub-root");
     if (!root) return;
+    const view = (k, label) => `<button type="button" class="pub-tab${st.view === k ? " is-on" : ""}" data-pub-view="${k}">${label}<small>${st.viewCounts[k]}</small></button>`;
     const tab = (k) => `<button type="button" class="pub-tab${st.tab === k ? " is-on" : ""}" data-pub-tab="${k}">${STATUS[k]}<small>${st.counts[k]}</small></button>`;
     let list;
     if (st.error) list = `<p class="text-sm text-red-700">${esc(st.error)}</p>`;
@@ -254,6 +308,7 @@
     const caret = keepQ ? document.activeElement.selectionStart : 0;
     root.innerHTML = `
       <p class="text-xs text-brand-slate mb-3">Publicações do Diário de Justiça Eletrônico Nacional dos advogados do escritório. Última busca com sucesso: <strong>${fmtDateTime(st.lastOk)}</strong>. A busca roda sozinha duas vezes por dia.</p>
+      <div class="flex gap-2 mb-2 overflow-x-auto" title="Não tratadas em cada grupo">${view("or", GROUPS.or.label)}${view("fel", GROUPS.fel.label)}${view("todos", "Todos")}</div>
       ${filtersHtml()}
       <div class="flex gap-2 mb-3 overflow-x-auto">${tab("nao_tratada")}${tab("tratada")}${tab("descartada")}</div>
       ${list}${more}`;
@@ -295,12 +350,16 @@
     const c = t.closest("[data-pub-copy]"); if (c) return void copyText(c.dataset.pubCopy);
     const tg = t.closest("[data-pub-toggle]"); if (tg) return void toggleOpen(Number(tg.dataset.pubToggle));
     const op = t.closest("[data-pub-open-proc]"); if (op) return void openProcessInNemo(Number(op.dataset.pubOpenProc));
+    const vw = t.closest("[data-pub-view]");
+    if (vw) { readQ(); st.view = vw.dataset.pubView; st.f.lawyer = ""; st.rows = []; return void load(false); }
     const tab = t.closest("[data-pub-tab]"); if (tab) { st.tab = tab.dataset.pubTab; st.rows = []; return void load(false); }
     if (t.closest("[data-pub-more]")) return void load(true);
     if (t.closest("[data-pub-search]")) { readQ(); st.rows = []; return void load(false); }
     if (t.closest("[data-pub-clear]")) { st.f = { lawyer: "", court: "", type: "", from: "", to: "", link: "", q: "" }; st.rows = []; return void load(false); }
   }
   function onChange(e) {
+    const so = e.target.closest("[data-pub-sort]");
+    if (so) { readQ(); st.sort = so.value; st.rows = []; return void load(false); }
     const f = e.target.closest("[data-pub-f]");
     if (!f) return;
     readQ();
