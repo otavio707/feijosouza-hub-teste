@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://cdn.jsdelivr.net; style-src 'self' https://fonts.googleapis.com; style-src-attr 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src 'self' data: blob: https://aofhagoifcnxkqkjakhj.supabase.co; connect-src 'self' https://aofhagoifcnxkqkjakhj.supabase.co; base-uri 'self'; form-action 'self'; object-src 'none'" />
 <meta name="referrer" content="strict-origin-when-cross-origin" />
-<title>TESTE — Nemo</title>
+<title>Nemo</title>
 <link rel="icon" href="assets/icon-navy.png" />
 
 <!-- Tipografia da marca: Quicksand (títulos) + Poppins (texto) -->
@@ -19,12 +19,11 @@
      https://www.npmjs.com/package/@supabase/supabase-js antes de trocar o
      número abaixo. -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0" integrity="sha384-JBR+x8blGwjDRO63aHCGiZMD4VNiTR4ZUGA+N6ZKLf3zNt1fK8IBpcgPaMrxqWBp" crossorigin="anonymous"></script>
-<link rel="stylesheet" href="style.css?v=11" />
-<link rel="stylesheet" href="tailwind.css?v=19" />
+<link rel="stylesheet" href="style.css?v=p5" />
+<link rel="stylesheet" href="tailwind.css?v=p1" />
 <meta name="robots" content="noindex, nofollow" />
 </head>
 <body class="min-h-screen bg-brand-bg text-brand-charcoal font-body">
-<div id="teste-banner">AMBIENTE DE TESTE — não é o Nemo da equipe. Dados de teste.</div>
 
   <!-- TELA DE LOGIN -->
   <div id="login-screen" class="min-h-screen flex items-center justify-center px-4 login-bg">
@@ -53,7 +52,10 @@
             <p id="welcome-msg" class="text-sm text-brand-mist"></p>
           </div>
         </button>
-        <button type="button" id="btn-logout" class="text-sm text-brand-mist hover:text-white transition">Sair</button>
+        <div class="flex items-center gap-4">
+          <div id="timer-slot" class="timer-slot"></div>
+          <button type="button" id="btn-logout" class="text-sm text-brand-mist hover:text-white transition">Sair</button>
+        </div>
       </div>
     </header>
 
@@ -65,11 +67,13 @@
         <button type="button" data-goto="kanban" data-nav="kanban" class="nav-item">Kanban</button>
         <button type="button" data-goto="timesheet" data-nav="timesheet" class="nav-item">Timesheet</button>
         <button type="button" data-goto="processos" data-nav="processos" class="nav-item">Processos e casos</button>
+        <button type="button" data-goto="publicacoes" data-nav="publicacoes" class="nav-item">Publicações<span id="pub-badge" class="nav-badge hidden"></span></button>
         <button type="button" data-goto="relatorios" data-nav="relatorios" class="nav-item">Relatórios</button>
         <span class="flex-1"></span>
         <div class="relative">
           <button type="button" id="nav-office-btn" data-nav="office" class="nav-item" aria-haspopup="true" aria-expanded="false">Hub <span aria-hidden="true">▾</span></button>
           <div id="nav-office-menu" class="nav-menu hidden" role="menu">
+            <button type="button" role="menuitem" data-goto="publicacoes" class="nav-menu-item pub-hub-item">Publicações<span id="pub-badge-hub" class="nav-badge hidden" style="margin-left:.35rem"></span><small>Diários de Justiça (DJEN)</small></button>
             <button type="button" role="menuitem" data-goto="homeoffice" class="nav-menu-item">Home office<small>Marque seus dias e veja a escala</small></button>
             <button type="button" role="menuitem" data-goto="equipe" class="nav-menu-item">Calendário da equipe<small>Quem está fora ou no escritório</small></button>
             <button type="button" role="menuitem" data-goto="ferias" class="nav-menu-item">Férias<small>Cadastre e acompanhe</small></button>
@@ -101,6 +105,11 @@
           <button type="button" data-goto="pedidos" class="text-sm font-medium text-amber-800 underline shrink-0">Ver pedidos</button>
         </div>
 
+        <div id="finance-requests-alert" class="hidden mb-6 flex items-center justify-between gap-4 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
+          <p id="finance-requests-alert-text" class="text-sm text-sky-900"></p>
+          <button type="button" id="finance-requests-alert-btn" class="text-sm font-medium text-sky-900 underline shrink-0">Ver pedidos do financeiro</button>
+        </div>
+
         <div id="half-day-alert" class="hidden mb-6 rounded-xl border border-sky-200 bg-sky-50 px-4 py-3">
           <p class="text-sm font-medium text-sky-900">Estagiárias em meio período (prova)</p>
           <ul id="half-day-alert-list" class="mt-1 text-sm text-sky-800 list-disc pl-5"></ul>
@@ -108,7 +117,7 @@
 
         <div id="meudia-root"></div>
 
-        <div id="home-office-section" class="mt-8">
+        <div id="home-office-section" class="mt-8 hidden">
           <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">No escritório hoje</h3>
         <div class="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 mb-2">
           <div class="stat-card">
@@ -483,11 +492,18 @@
               <option value="ti">TI</option>
               <option value="compras">Compras</option>
               <option value="reembolso">Reembolso</option>
+              <option value="nota_fiscal">Nota Fiscal (pedir emissão)</option>
+              <option value="pagamento">Conta para pagamento</option>
             </select>
             <input id="req-title" type="text" maxlength="200" placeholder="Assunto" class="border border-slate-200 rounded-lg px-3 py-2 text-sm" />
+            <input id="req-party" type="text" maxlength="200" placeholder="Cliente" class="hidden border border-slate-200 rounded-lg px-3 py-2 text-sm" />
             <div id="req-amount-wrap" class="hidden">
               <input id="req-amount" type="text" inputmode="decimal" maxlength="14" placeholder="Valor (R$)" class="border border-slate-200 rounded-lg px-3 py-2 text-sm w-full" />
             </div>
+            <label id="req-due-wrap" class="hidden text-xs text-brand-slate">Vencimento
+              <input id="req-due" type="date" class="border border-slate-200 rounded-lg px-3 py-2 text-sm w-full mt-1" />
+            </label>
+            <input id="req-paycode" type="text" maxlength="300" placeholder="Linha digitável ou chave PIX (opcional)" class="hidden border border-slate-200 rounded-lg px-3 py-2 text-sm sm:col-span-2" />
           </div>
           <textarea id="req-description" rows="3" maxlength="5000" placeholder="Detalhes do pedido" class="border border-slate-200 rounded-lg px-3 py-2 text-sm w-full mt-3"></textarea>
           <label class="block text-xs text-brand-slate mt-3"><span id="req-file-label">Anexo opcional (PDF ou imagem, até 10 MB)</span>
@@ -514,6 +530,9 @@
             <option value="ti">TI</option>
             <option value="compras">Compras</option>
             <option value="reembolso">Reembolso</option>
+            <option value="financeiro">Financeiro (notas e contas)</option>
+            <option value="nota_fiscal">Nota Fiscal</option>
+            <option value="pagamento">Conta para pagamento</option>
           </select>
         </div>
 
@@ -550,6 +569,12 @@
       <section id="panel-timesheet" class="tab-panel hidden">
         <h2 class="font-heading text-lg font-semibold mb-4 text-brand-navy">Timesheet</h2>
         <div id="ts-root"></div>
+      </section>
+
+      <!-- PAINEL: PUBLICAÇÕES (Diário de Justiça Eletrônico Nacional) -->
+      <section id="panel-publicacoes" class="tab-panel hidden">
+        <h2 class="font-heading text-lg font-semibold mb-4 text-brand-navy">Publicações</h2>
+        <div id="pub-root"></div>
       </section>
 
       <!-- PAINEL: RELATÓRIOS (horas e produtividade) -->
@@ -713,11 +738,12 @@
     </nav>
   </div>
 
-  <script src="config.js"></script>
-  <script src="app.js?v=11"></script>
-  <script src="comercial.js?v=2"></script>
-  <script src="financeiro.js?v=13"></script>
-  <script src="processos.js?v=34"></script>
-  <script src="relatorios.js?v=5"></script>
+  <script src="config.js?v=sp1"></script>
+  <script src="app.js?v=p7"></script>
+  <script src="comercial.js?v=p1"></script>
+  <script src="financeiro.js?v=p8"></script>
+  <script src="processos.js?v=p30"></script>
+  <script src="relatorios.js?v=p1"></script>
+  <script src="publicacoes.js?v=p1"></script>
 </body>
 </html>

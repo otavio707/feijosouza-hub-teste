@@ -8,6 +8,10 @@ const sb = window.supabase.createClient(cfg.SUPABASE_URL, cfg.SUPABASE_ANON_KEY)
 document.getElementById("login-office-name").textContent = "Nemo";
 document.getElementById("app-office-name").textContent = "Nemo";
 
+// Endereço com que a página foi aberta (ex.: #processos/123, vindo de "Abrir em nova guia").
+// Guardado antes de o histórico do Nemo reescrever o endereço.
+let bootHash = window.location.hash || "";
+
 let currentUser = null;
 let currentProfile = null;
 
@@ -64,6 +68,11 @@ async function boot() {
   if (data.session) {
     await enterApp(data.session.user);
   } else {
+    // Quem abre um link do Nemo (ex.: #atividade/123) sem estar logado: guardamos o destino
+    // para abrir depois do login pela Microsoft, que recarrega a página.
+    try {
+      if (bootHash && !/access_token|refresh_token|provider_token/.test(bootHash)) sessionStorage.setItem("nemoPendingHash", bootHash);
+    } catch (e) { /* sem armazenamento: só não lembra o destino */ }
     document.getElementById("login-screen").classList.remove("hidden");
     document.getElementById("app-screen").classList.add("hidden");
   }
@@ -111,8 +120,89 @@ async function enterApp(user) {
     loadShiftSwaps(),
     loadProfileTab(),
   ]);
-  if (window.renderMeuDia) window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
+  const routed = await applyBootRoute().catch((e) => { console.error("Endereço:", e); return false; });
+  if (!routed && window.renderMeuDia) window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
 }
+
+// Abre direto a tela pedida no endereço (#agenda, #processos/123, #processos/pasta/ID, #atividade/ID).
+// Sem endereço válido, segue para o "Meu dia" como sempre.
+async function applyBootRoute() {
+  let h = String(bootHash || "").replace(/^#/, "");
+  bootHash = "";
+  let pending = "";
+  try { pending = sessionStorage.getItem("nemoPendingHash") || ""; sessionStorage.removeItem("nemoPendingHash"); } catch (e) { /* ignora */ }
+  if ((!h || /access_token|refresh_token|provider_token/.test(h)) && pending) h = pending.replace(/^#/, "");
+  if (!h || /access_token|refresh_token|provider_token/.test(h)) return false;
+  const parts = h.split("/");
+  const panel = parts[0];
+  // #atividade/123: abre a atividade direto (botão dos e-mails de designação).
+  if (panel === "atividade" && /^\d+$/.test(parts[1] || "") && window.openActivityById) {
+    if (window.renderMeuDia) await window.renderMeuDia().catch((e) => console.error("Meu dia:", e));
+    await window.openActivityById(Number(parts[1])).catch((e) => console.error("Atividade:", e));
+    return true;
+  }
+  if (!panel || panel === "home" || !document.getElementById("panel-" + panel)) return false;
+  if ((panel === "comercial" || panel === "financeiro") && !currentProfile?.is_admin) return false;
+  if (panel === "processos" && parts[1] && window.restoreProcesses) {
+    let s = null;
+    if (parts[1] === "pasta" && parts[2]) s = { view: "folder", folderId: decodeURIComponent(parts[2]), tab: "resumo", back: [] };
+    else if (/^\d+$/.test(parts[1])) s = { view: "detail", openId: Number(parts[1]), tab: "resumo", back: [] };
+    if (s) {
+      goToPanel("processos", { skipRender: true, noPush: true });
+      await window.restoreProcesses(s);
+      if (window.procSnapshot) hubPush({ panel: "processos", ...window.procSnapshot() });
+      return true;
+    }
+  }
+  goToPanel(panel);
+  return true;
+}
+
+// ----------------------------------------------------------------------------
+// Botão direito: "Abrir em nova guia" nos itens que levam a outra tela
+// (menu, atalhos, processos, pastas, atividades). Links comuns mantêm o menu do navegador.
+// ----------------------------------------------------------------------------
+(function setupContextMenu() {
+  let menu = null;
+  const close = () => { if (menu) { menu.remove(); menu = null; } };
+  const routeFor = (el) => {
+    if (!el || !el.closest || el.closest("a[href]")) return null;
+    const r = window.hubRouteFor ? window.hubRouteFor(el) : null;
+    if (r) return r;
+    const g = el.closest("[data-goto]");
+    return g && g.dataset.goto ? "#" + g.dataset.goto : null;
+  };
+  document.addEventListener("contextmenu", (e) => {
+    if (menu && menu.contains(e.target)) return;
+    close();
+    if (typeof currentUser === "undefined" || !currentUser) return;
+    const route = routeFor(e.target);
+    if (!route) return;
+    e.preventDefault();
+    const url = window.location.origin + window.location.pathname + window.location.search + route;
+    menu = document.createElement("div");
+    menu.setAttribute("role", "menu");
+    menu.style.cssText = "position:fixed;z-index:200;min-width:190px;background:#fff;border:1px solid #cbd5e1;border-radius:10px;box-shadow:0 8px 24px rgba(15,23,42,.18);padding:4px;font-size:14px;";
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitem");
+    b.textContent = "Abrir em nova guia";
+    b.style.cssText = "display:block;width:100%;text-align:left;padding:8px 12px;border-radius:7px;background:transparent;border:0;cursor:pointer;color:#0f172a;";
+    b.onmouseenter = () => { b.style.background = "#f1f5f9"; };
+    b.onmouseleave = () => { b.style.background = "transparent"; };
+    b.onclick = () => { close(); window.open(url, "_blank", "noopener"); };
+    menu.appendChild(b);
+    document.body.appendChild(menu);
+    const w = menu.offsetWidth, h = menu.offsetHeight;
+    menu.style.left = Math.max(4, Math.min(e.clientX, window.innerWidth - w - 4)) + "px";
+    menu.style.top = Math.max(4, Math.min(e.clientY, window.innerHeight - h - 4)) + "px";
+  });
+  document.addEventListener("click", (e) => { if (menu && !menu.contains(e.target)) close(); }, true);
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") close(); });
+  window.addEventListener("scroll", close, true);
+  window.addEventListener("blur", close);
+  window.addEventListener("resize", close);
+})();
 
 async function ensureProfileLoaded(user) {
   // O gatilho do banco cria o perfil no primeiro login; pode haver uma
@@ -141,7 +231,7 @@ const hubKey = (s) => JSON.stringify({ ...s, idx: 0, scrollY: 0 });
 function hubUrl(s) {
   let h = "#" + s.panel;
   if (s.panel === "processos" && s.view === "detail" && s.openId) h += "/" + s.openId;
-  else if (s.panel === "processos" && s.view === "folder") h += "/pasta";
+  else if (s.panel === "processos" && s.view === "folder") h += "/pasta" + (s.folderId ? "/" + encodeURIComponent(s.folderId) : "");
   return location.pathname + location.search + h;
 }
 
@@ -224,7 +314,7 @@ function setupNav() {
 
 // Qual item do menu fica marcado em cada tela (as demais ficam sob "Hub").
 function markNav(key) {
-  const k = key === "home" || key === "processos" || key === "agenda" || key === "kanban" || key === "timesheet" || key === "relatorios" ? key : "office";
+  const k = key === "home" || key === "processos" || key === "agenda" || key === "kanban" || key === "timesheet" || key === "relatorios" || key === "publicacoes" ? key : "office";
   document.querySelectorAll("[data-nav]").forEach((el) => el.classList.toggle("is-active", el.dataset.nav === k));
 }
 
@@ -242,6 +332,7 @@ function goToPanel(key, opts) {
   if (key === "agenda" && window.renderAgenda) window.renderAgenda().catch((e) => console.error("Agenda:", e));
   if (key === "kanban" && window.renderKanban) window.renderKanban().catch((e) => console.error("Kanban:", e));
   if (key === "timesheet" && window.renderTimesheet) window.renderTimesheet().catch((e) => console.error("Timesheet:", e));
+  if (key === "publicacoes" && window.renderPublicacoes) window.renderPublicacoes().catch((e) => console.error("Publicações:", e));
   if (key === "relatorios" && window.renderReports) window.renderReports().catch((e) => console.error("Relatórios:", e));
   if (key === "equipe") renderTeamCalendar().catch((e) => console.error("Calendário:", e));
   if (key === "pedidos") renderRequests().catch((e) => console.error("Pedidos:", e));
@@ -3099,7 +3190,14 @@ function setupTeamCalendarControls() {
 // (a RLS garante isso no banco). Comprovantes ficam no bucket privado
 // "requests" e abrem por link temporário.
 
-const REQUEST_KIND_LABELS = { ti: "TI", compras: "Compras", reembolso: "Reembolso" };
+const REQUEST_KIND_LABELS = { ti: "TI", compras: "Compras", reembolso: "Reembolso", nota_fiscal: "Nota Fiscal", pagamento: "Conta para pagamento" };
+const FINANCE_KINDS = ["nota_fiscal", "pagamento"];
+// Nos pedidos ao financeiro, "Concluído" tem nome próprio: nota emitida / conta paga.
+function requestStatusLabel(r) {
+  if (r.status === "done" && r.kind === "nota_fiscal") return "Nota emitida";
+  if (r.status === "done" && r.kind === "pagamento") return "Pago";
+  return REQUEST_STATUS_LABELS[r.status] || r.status;
+}
 const REQUEST_STATUS_LABELS = { pending: "Pendente", approved: "Aprovado", rejected: "Recusado", done: "Concluído" };
 const REQUEST_STATUS_CLASSES = {
   pending: "bg-amber-100 text-amber-800",
@@ -3138,12 +3236,24 @@ function requestKindClass() {
 
 function updateRequestFormFields() {
   const kind = document.getElementById("req-kind").value;
-  const amountWrap = document.getElementById("req-amount-wrap");
+  const nf = kind === "nota_fiscal";
+  const pay = kind === "pagamento";
+  const fin = nf || pay;
+  const show = (id, on) => document.getElementById(id)?.classList.toggle("hidden", !on);
+  show("req-title", !fin);
+  show("req-party", fin);
+  show("req-due-wrap", pay);
+  show("req-paycode", pay);
+  show("req-amount-wrap", kind === "reembolso" || kind === "compras" || fin);
+  const party = document.getElementById("req-party");
+  if (party) party.placeholder = nf ? "Cliente (para quem emitir a nota)" : "Fornecedor ou favorecido";
   const amountInput = document.getElementById("req-amount");
-  amountWrap.classList.toggle("hidden", kind !== "reembolso" && kind !== "compras");
-  amountInput.placeholder = kind === "reembolso" ? "Valor do reembolso (R$)" : "Valor estimado (R$, opcional)";
+  amountInput.placeholder = kind === "reembolso" ? "Valor do reembolso (R$)" : nf ? "Valor da nota (R$)" : pay ? "Valor a pagar (R$)" : "Valor estimado (R$, opcional)";
+  document.getElementById("req-description").placeholder = nf
+    ? "Dados para emissão: CNPJ ou CPF, descrição do serviço, processo ou pasta"
+    : pay ? "Observações: o que é a conta e a que cliente ou processo se refere" : "Detalhes do pedido";
   document.getElementById("req-file-label").textContent =
-    kind === "reembolso" ? "Comprovante (PDF ou imagem, até 10 MB)" : "Anexo opcional (PDF ou imagem, até 10 MB)";
+    kind === "reembolso" ? "Comprovante (PDF ou imagem, até 10 MB)" : pay ? "Boleto ou conta (PDF ou imagem, até 10 MB)" : "Anexo opcional (PDF ou imagem, até 10 MB)";
 }
 
 function setupRequestsControls() {
@@ -3196,19 +3306,28 @@ async function submitRequest() {
   };
 
   const kind = document.getElementById("req-kind").value;
-  const title = document.getElementById("req-title").value.trim();
+  const fin = FINANCE_KINDS.includes(kind);
+  const party = (document.getElementById("req-party").value || "").trim();
+  const dueDate = document.getElementById("req-due").value || "";
+  const payCode = (document.getElementById("req-paycode").value || "").trim();
+  let title = document.getElementById("req-title").value.trim();
+  if (fin) {
+    if (!party) return showError(kind === "nota_fiscal" ? "Informe o cliente da nota." : "Informe o fornecedor ou favorecido.");
+    title = ((kind === "nota_fiscal" ? "Nota fiscal – " : "Pagar – ") + party).slice(0, 200);
+    if (kind === "pagamento" && !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) return showError("Informe o vencimento da conta.");
+  }
   const description = document.getElementById("req-description").value.trim();
   const amountText = document.getElementById("req-amount").value.trim();
   const file = document.getElementById("req-file").files[0];
 
   if (!title) return showError("Preencha o assunto do pedido.");
   let amount = null;
-  if (kind === "reembolso" || kind === "compras") {
+  if (kind === "reembolso" || kind === "compras" || fin) {
     if (amountText) {
       amount = parseMoneyBRL(amountText);
       if (amount === null) return showError("Valor inválido. Exemplo: 120,50");
-    } else if (kind === "reembolso") {
-      return showError("Informe o valor do reembolso.");
+    } else if (kind === "reembolso" || fin) {
+      return showError(kind === "reembolso" ? "Informe o valor do reembolso." : "Informe o valor.");
     }
   }
   if (file) {
@@ -3243,6 +3362,9 @@ async function submitRequest() {
     amount,
     attachment_path: attachmentPath,
     attachment_name: file ? file.name.slice(0, 255) : null,
+    client_name: fin ? party : null,
+    due_date: kind === "pagamento" ? dueDate : null,
+    pay_code: kind === "pagamento" && payCode ? payCode.slice(0, 300) : null,
     user_id: currentUser.id,
   });
 
@@ -3254,6 +3376,9 @@ async function submitRequest() {
   }
 
   document.getElementById("req-title").value = "";
+  document.getElementById("req-party").value = "";
+  document.getElementById("req-due").value = "";
+  document.getElementById("req-paycode").value = "";
   document.getElementById("req-description").value = "";
   document.getElementById("req-amount").value = "";
   document.getElementById("req-file").value = "";
@@ -3278,11 +3403,12 @@ function buildRequestCard(r) {
   const mine = r.user_id === currentUser.id;
   const showWho = requestsScope === "all" && isAdmin;
   const who = r.requester?.full_name || r.requester?.email || "";
-  const details = [r.amount != null ? formatMoneyBRL(r.amount) : ""].filter(Boolean);
+  const overdue = r.kind === "pagamento" && r.status === "pending" && r.due_date && r.due_date < toISODate(new Date());
+  const details = [r.amount != null ? formatMoneyBRL(r.amount) : "", r.due_date ? (overdue ? "VENCIDA em " : "Vence em ") + formatDateBR(r.due_date) : ""].filter(Boolean);
   const decider = r.decider?.full_name || r.decider?.email || "";
   const decisionLine =
     r.status !== "pending" && r.decided_at
-      ? `${REQUEST_STATUS_LABELS[r.status]}${decider ? " por " + decider : ""} em ${formatDateBR(r.decided_at.slice(0, 10))}`
+      ? `${requestStatusLabel(r)}${decider ? " por " + decider : ""} em ${formatDateBR(r.decided_at.slice(0, 10))}`
       : "";
 
   const card = document.createElement("div");
@@ -3292,7 +3418,7 @@ function buildRequestCard(r) {
       <div class="min-w-0">
         <div class="flex flex-wrap items-center gap-2 mb-1">
           <span class="text-xs rounded-full px-2.5 py-0.5 ${requestKindClass(r.kind)}">${escapeHtml(REQUEST_KIND_LABELS[r.kind] || r.kind)}</span>
-          <span class="text-xs rounded-full px-2.5 py-0.5 ${REQUEST_STATUS_CLASSES[r.status] || ""}">${escapeHtml(REQUEST_STATUS_LABELS[r.status] || r.status)}</span>
+          <span class="text-xs rounded-full px-2.5 py-0.5 ${REQUEST_STATUS_CLASSES[r.status] || ""}">${escapeHtml(requestStatusLabel(r))}</span>
         </div>
         <p class="font-medium break-words">${escapeHtml(r.title)}</p>
         <p class="text-xs text-brand-mist mt-0.5">${
@@ -3305,7 +3431,8 @@ function buildRequestCard(r) {
           : ""
       }
     </div>
-    ${details.length ? `<p class="text-sm text-brand-slate mt-2">${escapeHtml(details.join(" · "))}</p>` : ""}
+    ${details.length ? `<p class="text-sm mt-2 ${overdue ? "text-red-600 font-medium" : "text-brand-slate"}">${escapeHtml(details.join(" · "))}</p>` : ""}
+    ${r.pay_code ? `<p class="text-sm text-brand-slate mt-1 break-all"><span class="text-xs text-brand-mist">Linha digitável ou PIX:</span> <span class="select-all">${escapeHtml(r.pay_code)}</span></p>` : ""}
     ${r.description ? `<p class="text-sm text-brand-slate mt-2 whitespace-pre-line break-words">${escapeHtml(r.description)}</p>` : ""}
     ${
       r.attachment_path
@@ -3326,8 +3453,8 @@ function buildRequestCard(r) {
             }
             <p data-decision-error class="text-sm text-red-500 mt-1 hidden"></p>
             <div class="flex flex-wrap gap-3 mt-2">
-              ${r.status === "pending" ? `<button type="button" data-decide="approved" class="text-sm font-medium text-green-700 hover:underline">Aprovar</button>` : ""}
-              ${r.status === "pending" || r.status === "approved" ? `<button type="button" data-decide="done" class="text-sm font-medium text-brand-navy hover:underline">Marcar como concluído</button>` : ""}
+              ${r.status === "pending" && !FINANCE_KINDS.includes(r.kind) ? `<button type="button" data-decide="approved" class="text-sm font-medium text-green-700 hover:underline">Aprovar</button>` : ""}
+              ${r.status === "pending" || r.status === "approved" ? `<button type="button" data-decide="done" class="text-sm font-medium text-brand-navy hover:underline">${r.kind === "nota_fiscal" ? "Marcar nota como emitida" : r.kind === "pagamento" ? "Marcar como paga" : "Marcar como concluído"}</button>` : ""}
               ${r.status === "pending" || r.status === "approved" ? `<button type="button" data-decide="rejected" class="text-sm font-medium text-red-600 hover:underline">Recusar</button>` : ""}
               ${r.status === "rejected" || r.status === "done" ? `<button type="button" data-decide="pending" class="text-sm text-brand-slate hover:underline">Reabrir</button>` : ""}
             </div>
@@ -3423,7 +3550,8 @@ async function renderRequests() {
     .limit(requestsLimit + 1);
   if (!(isAdmin && requestsScope === "all")) query = query.eq("user_id", currentUser.id);
   if (requestsStatusFilter !== "all") query = query.eq("status", requestsStatusFilter);
-  if (requestsKindFilter !== "all") query = query.eq("kind", requestsKindFilter);
+  if (requestsKindFilter === "financeiro") query = query.in("kind", FINANCE_KINDS);
+  else if (requestsKindFilter !== "all") query = query.eq("kind", requestsKindFilter);
 
   const { data, error } = await query;
   if (token !== requestsToken) return;
@@ -3448,23 +3576,52 @@ async function renderRequests() {
 async function renderPendingRequestsAlert() {
   const el = document.getElementById("pending-requests-alert");
   if (!el) return;
+  const finEl = document.getElementById("finance-requests-alert");
   if (!currentProfile?.is_admin) {
     el.classList.add("hidden");
+    finEl?.classList.add("hidden");
     return;
   }
-  const { count } = await sb
-    .from("internal_requests")
-    .select("id", { count: "exact", head: true })
-    .eq("status", "pending");
+  // Pedidos ao financeiro (nota fiscal e contas) têm aviso próprio; o aviso geral conta os demais.
+  const [gen, fin] = await Promise.all([
+    sb.from("internal_requests").select("id", { count: "exact", head: true }).eq("status", "pending").not("kind", "in", "(nota_fiscal,pagamento)"),
+    sb.from("internal_requests").select("kind").eq("status", "pending").in("kind", FINANCE_KINDS).limit(200),
+  ]);
+  const count = gen.count;
   if (!count) {
     el.classList.add("hidden");
-    return;
+  } else {
+    document.getElementById("pending-requests-alert-text").textContent =
+      count === 1
+        ? "1 pedido interno aguardando decisão"
+        : `${count} pedidos internos aguardando decisão`;
+    el.classList.remove("hidden");
   }
-  document.getElementById("pending-requests-alert-text").textContent =
-    count === 1
-      ? "1 pedido interno aguardando decisão"
-      : `${count} pedidos internos aguardando decisão`;
-  el.classList.remove("hidden");
+  if (finEl) {
+    const rows = fin.data || [];
+    const nf = rows.filter((x) => x.kind === "nota_fiscal").length;
+    const pg = rows.filter((x) => x.kind === "pagamento").length;
+    if (!nf && !pg) {
+      finEl.classList.add("hidden");
+    } else {
+      const parts = [];
+      if (nf) parts.push(nf === 1 ? "1 nota fiscal para emitir" : `${nf} notas fiscais para emitir`);
+      if (pg) parts.push(pg === 1 ? "1 conta para pagar" : `${pg} contas para pagar`);
+      document.getElementById("finance-requests-alert-text").textContent = "Financeiro: " + parts.join(" e ");
+      finEl.classList.remove("hidden");
+      const btn = document.getElementById("finance-requests-alert-btn");
+      if (btn && !btn.dataset.bound) {
+        btn.dataset.bound = "1";
+        btn.addEventListener("click", () => {
+          requestsScope = "all";
+          requestsStatusFilter = "pending";
+          requestsKindFilter = "financeiro";
+          requestsLimit = REQUEST_PAGE_SIZE;
+          goToPanel("pedidos");
+        });
+      }
+    }
+  }
 }
 
 async function loadRequestsHome() {

@@ -11,7 +11,7 @@
   "use strict";
 
   // Área de dados: "teste" enquanto estamos testando; null quando for para produção (schema public).
-  const DB_SCHEMA = "teste";
+  const DB_SCHEMA = null;
   const db = DB_SCHEMA ? sb.schema(DB_SCHEMA) : sb;
 
   const STATUS = {
@@ -122,6 +122,9 @@
     actions: [],
     subjects: [],
     openActs: [],
+    links: [], // vínculos entre processos (árvore processual)
+    lmodal: null, // janela "Vincular processo existente"
+    lrm: null, // vínculo aguardando confirmação para ser desfeito
     listView: "lista", // "lista" | "pastas"
     actFilter: "abertas",
     hKind: "",
@@ -197,7 +200,7 @@
   }
 
   async function loadList() {
-    const [list, parties, people, folders, actions, subjects, openActs] = await Promise.all([
+    const [list, parties, people, folders, actions, subjects, openActs, links] = await Promise.all([
       fetchAll(() =>
         db.from("processes")
           .select("id,cnj_number,title,client_name,folder,folder_id,kind,action_type,subject,court,instance,status,responsible_id,last_movement_on")
@@ -212,8 +215,11 @@
       fetchAll(() => db.from("action_types").select("id,name").order("id")),
       fetchAll(() => db.from("subject_types").select("id,name").order("id")),
       fetchOpenActs(),
+      fetchAll(() => db.from("process_links").select("id,process_id,related_id,kind").order("id")).catch(() => []),
     ]);
     st.list = list;
+    st.links = links;
+    linkCache.idx = null;
     st.parties = parties;
     setPeople(people);
     st.folders = folders.sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
@@ -251,6 +257,7 @@
     if (acts.error) throw acts.error;
     if (sheets.error) throw sheets.error;
     st.detail = { process: p.data, parties: parties.data || [], history: history.data || [], activities: acts.data || [], timesheets: sheets.data || [] };
+    st.detail.pubOpen = window.pubProcessOpenCount ? await window.pubProcessOpenCount(p.data) : 0;
   }
 
   // --------------------------------------------------------------------------
@@ -283,6 +290,322 @@
       .sort((a, b) => String(b.last_movement_on || "").localeCompare(String(a.last_movement_on || "")) || b.id - a.id);
   }
 
+
+  // --------------------------------------------------------------------------
+  // Árvore processual: principal, derivados (recursos, incidentes), apensos e conexos
+  // --------------------------------------------------------------------------
+
+  const LINK_KIND = { derivado: "Derivado", apenso: "Apenso", conexo: "Conexo" };
+  const LINK_CHIP = { derivado: "border-sky-200 bg-sky-50 text-sky-800", apenso: "border-amber-200 bg-amber-50 text-amber-800", conexo: "border-slate-200 bg-slate-50 text-slate-700" };
+  const linkCache = { idx: null, listRef: null, map: null };
+
+  function procMap() {
+    if (linkCache.listRef !== st.list) {
+      linkCache.listRef = st.list;
+      linkCache.map = new Map(st.list.map((r) => [r.id, r]));
+    }
+    return linkCache.map;
+  }
+
+  // parentOf: filho → { linkId, id (principal), kind }; kids: principal → [{ linkId, id, kind }]; conexos: processo → [{ linkId, id }]
+  function linkIdx() {
+    if (linkCache.idx) return linkCache.idx;
+    const parentOf = new Map(), kids = new Map(), conexos = new Map();
+    for (const l of st.links) {
+      if (l.kind === "conexo") {
+        for (const [a, b] of [[l.process_id, l.related_id], [l.related_id, l.process_id]]) {
+          if (!conexos.has(a)) conexos.set(a, []);
+          conexos.get(a).push({ linkId: l.id, id: b });
+        }
+      } else {
+        parentOf.set(l.related_id, { linkId: l.id, id: l.process_id, kind: l.kind });
+        if (!kids.has(l.process_id)) kids.set(l.process_id, []);
+        kids.get(l.process_id).push({ linkId: l.id, id: l.related_id, kind: l.kind });
+      }
+    }
+    return (linkCache.idx = { parentOf, kids, conexos });
+  }
+
+  function linkRoot(id) {
+    const { parentOf } = linkIdx();
+    const seen = new Set([id]);
+    let cur = id;
+    while (parentOf.has(cur) && !seen.has(parentOf.get(cur).id)) {
+      cur = parentOf.get(cur).id;
+      seen.add(cur);
+    }
+    return cur;
+  }
+
+  const procTitleOf = (id) => procMap().get(id)?.title || "Processo " + id;
+  const linkChip = (kind) => `<span class="${TS_CHIP} ${LINK_CHIP[kind] || LINK_CHIP.conexo}">${esc(LINK_KIND[kind] || kind)}</span>`;
+
+  // Cartão "Processos relacionados" do resumo do processo.
+  function linksCardHtml(p) {
+    const { kids, conexos } = linkIdx();
+    const pm = procMap();
+    const rm = (linkId) => `<button type="button" data-link-rm="${linkId}" class="text-xs underline ${st.lrm === linkId ? "text-rose-700" : "text-brand-slate"} whitespace-nowrap">${st.lrm === linkId ? "Confirmar: desvincular" : "Desvincular"}</button>`;
+    const node = (id, depth, kind, linkId) => {
+      const r = pm.get(id);
+      const here = id === p.id;
+      const sub = r ? [r.action_type, r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + r.cnj_number : "") : r.cnj_number || "Sem número", r.status !== "ativo" ? STATUS[r.status] || r.status : ""].filter(Boolean).join(" · ") : "";
+      return `<li class="flex items-start gap-2 py-1.5" style="padding-left:${depth * 20}px">
+        <span class="text-brand-slate text-sm leading-5">${depth ? "↳" : "•"}</span>
+        <div class="min-w-0 flex-1">
+          <p class="text-sm leading-5 ${here ? "font-semibold text-brand-navy" : "text-brand-navy"}">${here ? esc(r?.title || p.title) : `<button type="button" data-proc-open="${id}" class="underline text-left">${esc(r?.title || "Processo " + id)}</button>`}${here ? ` <span class="text-xs font-normal text-brand-slate">(este)</span>` : ""} ${kind ? linkChip(kind) : depth === 0 && (kids.get(id) || []).length ? `<span class="${TS_CHIP} border-violet-200 bg-violet-50 text-violet-800">Principal</span>` : ""}</p>
+          <p class="text-xs text-brand-slate">${esc(sub)}</p>
+        </div>
+        ${linkId ? rm(linkId) : ""}
+      </li>`;
+    };
+    const seen = new Set();
+    const walk = (id, depth, kind, linkId) => {
+      if (seen.has(id)) return "";
+      seen.add(id);
+      return node(id, depth, kind, linkId) + (kids.get(id) || []).map((k) => walk(k.id, depth + 1, k.kind, k.linkId)).join("");
+    };
+    const root = linkRoot(p.id);
+    const hasTree = (kids.get(root) || []).length > 0;
+    const treeHtml = hasTree ? `<ul class="divide-y divide-slate-100">${walk(root, 0, null, null)}</ul>` : "";
+    const cx = conexos.get(p.id) || [];
+    const cxHtml = cx.length
+      ? `<div class="${hasTree ? "border-t border-slate-100 mt-3 pt-3" : ""}"><p class="text-xs text-brand-slate mb-1">Conexos / relacionados</p><ul class="divide-y divide-slate-100">${cx.map((c) => node(c.id, 0, "conexo", c.linkId).replace("•", "↔")).join("")}</ul></div>`
+      : "";
+    const empty = !hasTree && !cx.length ? `<p class="text-sm text-brand-slate">Este ${p.kind === "caso" ? "caso" : "processo"} não está ligado a nenhum outro. Use os botões abaixo para ligar um recurso (como Agravo de Instrumento), um apenso ou um processo conexo.</p>` : "";
+    return `
+      <div class="card" id="proc-links-card">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Processos relacionados</h3>
+        ${empty}${treeHtml}${cxHtml}
+        <div class="mt-3 flex flex-wrap gap-x-4 gap-y-1">
+          <button type="button" data-proc="link-open" class="text-sm underline text-brand-navy">Vincular processo existente</button>
+          <button type="button" data-proc="link-new" class="text-sm underline text-brand-navy">Novo processo derivado</button>
+        </div>
+      </div>`;
+  }
+
+  // Linha "↳ Derivado de …" no cabeçalho do processo.
+  function parentLineHtml(p) {
+    const pr = linkIdx().parentOf.get(p.id);
+    if (!pr) return "";
+    const act = p.action_type ? `${esc(p.action_type)}, ${esc((LINK_KIND[pr.kind] || "Derivado").toLowerCase())}` : esc(LINK_KIND[pr.kind] || "Derivado");
+    return `<p class="text-sm text-brand-slate">↳ ${act} de <button type="button" data-proc-open="${pr.id}" class="underline">${esc(procTitleOf(pr.id))}</button></p>`;
+  }
+
+  // Ordena as linhas da lista para que derivados e apensos fiquem logo abaixo do principal.
+  function treeOrder(rows) {
+    const { parentOf, kids } = linkIdx();
+    if (!st.links.length) return rows.map((r) => ({ r, depth: 0 }));
+    const inRows = new Set(rows.map((r) => r.id));
+    const pos = new Map(rows.map((r, i) => [r.id, i]));
+    const out = [];
+    const seen = new Set();
+    const add = (r, depth, kind) => {
+      if (seen.has(r.id)) return;
+      seen.add(r.id);
+      out.push({ r, depth, kind });
+      const ch = (kids.get(r.id) || []).filter((k) => inRows.has(k.id)).sort((a, b) => pos.get(a.id) - pos.get(b.id));
+      for (const k of ch) add(rows[pos.get(k.id)], depth + 1, k.kind);
+    };
+    for (const r of rows) {
+      const pr = parentOf.get(r.id);
+      if (pr && inRows.has(pr.id)) continue; // entra embaixo do principal
+      add(r, 0, null);
+    }
+    for (const r of rows) add(r, 0, null); // proteção contra ciclos
+    return out;
+  }
+
+  // Texto de apoio abaixo do título, na lista: de quem é derivado e com quem é conexo.
+  function listLinkNotes(row, depth) {
+    const { parentOf, kids, conexos } = linkIdx();
+    const bits = [];
+    const pr = parentOf.get(row.id);
+    if (pr && depth === 0) bits.push(`↳ ${(LINK_KIND[pr.kind] || "Derivado").toLowerCase()} de ${esc(clip(procTitleOf(pr.id), 70))}`);
+    const nk = (kids.get(row.id) || []).length;
+    if (nk) bits.push(`${nk} vinculado${nk > 1 ? "s" : ""} (derivados/apensos)`);
+    const cx = conexos.get(row.id) || [];
+    if (cx.length) bits.push(`conexo a ${cx.slice(0, 2).map((c) => esc(clip(procTitleOf(c.id), 50))).join("; ")}${cx.length > 2 ? ` e mais ${cx.length - 2}` : ""}`);
+    return bits.length ? `<p class="text-xs text-violet-700">${bits.join(" · ")}</p>` : "";
+  }
+
+  // ---- Janela "Vincular processo existente" ----
+
+  const LINK_RELS = [
+    ["tem_derivado", "O outro é derivado deste (recurso, incidente, cumprimento…)"],
+    ["derivado_de", "Este é derivado do outro (o outro é o principal)"],
+    ["tem_apenso", "O outro é apenso a este"],
+    ["apenso_de", "Este é apenso ao outro"],
+    ["conexo", "Conexo / relacionado (mesmo nível, sem principal)"],
+  ];
+
+  function linkedWith(id) {
+    const out = new Set();
+    for (const l of st.links) {
+      if (l.process_id === id) out.add(l.related_id);
+      if (l.related_id === id) out.add(l.process_id);
+    }
+    return out;
+  }
+
+  function linkCandidates(lm) {
+    const cur = st.detail?.process;
+    if (!cur) return [];
+    const skip = linkedWith(cur.id);
+    skip.add(cur.id);
+    const q = norm(lm.q).trim();
+    if (!q) {
+      if (!cur.client_name) return [];
+      return st.list.filter((r) => !skip.has(r.id) && r.client_name === cur.client_name).slice(0, 8);
+    }
+    const partyByProc = new Map();
+    for (const x of st.parties) {
+      if (!partyByProc.has(x.process_id)) partyByProc.set(x.process_id, []);
+      partyByProc.get(x.process_id).push(x.name);
+    }
+    const words = q.split(/\s+/);
+    return st.list
+      .filter((r) => {
+        if (skip.has(r.id)) return false;
+        const hay = norm([r.title, r.cnj_number, r.client_name, ...(partyByProc.get(r.id) || [])].join(" | "));
+        return words.every((w) => hay.includes(w));
+      })
+      .slice(0, 8);
+  }
+
+  function linkResultsHtml() {
+    const lm = st.lmodal;
+    if (!lm) return "";
+    const list = linkCandidates(lm);
+    if (!list.length) return `<p class="text-sm text-brand-slate py-2">${lm.q.trim() ? "Nenhum processo encontrado." : "Digite o nome, o número do processo ou o cliente."}</p>`;
+    return `<p class="text-xs text-brand-slate mb-1">${lm.q.trim() ? "Resultados" : "Outros processos do mesmo cliente"}</p><ul class="divide-y divide-slate-100 border border-slate-200 rounded-lg">${list.map((r) => `
+      <li><button type="button" data-link-pick="${r.id}" class="w-full text-left px-3 py-2 hover:bg-slate-50 ${lm.picked === r.id ? "bg-slate-100" : ""}">
+        <p class="text-sm text-brand-navy">${esc(r.title)}</p>
+        <p class="text-xs text-brand-slate">${esc(r.cnj_number || "Sem número")}${r.client_name ? " · " + esc(r.client_name) : ""}${r.status !== "ativo" ? " · " + esc(STATUS[r.status] || r.status) : ""}</p>
+      </button></li>`).join("")}</ul>`;
+  }
+
+  function linkModalHtml() {
+    const lm = st.lmodal;
+    const cur = st.detail.process;
+    const picked = lm.picked != null ? procMap().get(lm.picked) : null;
+    return `
+      <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="lmodal-backdrop">
+        <div class="card w-full max-w-xl mt-10" role="dialog" aria-modal="true">
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Vincular processo existente</h3>
+          <p class="text-sm text-brand-slate mb-4">A partir de: <span class="text-brand-navy">${esc(cur.title)}</span></p>
+          <label class="text-xs text-brand-slate block">Como os dois se relacionam
+            <select id="plk-rel" class="${INPUT} mt-1">${LINK_RELS.map(([k, l]) => `<option value="${k}" ${lm.rel === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+          </label>
+          <label class="text-xs text-brand-slate block mt-3">Buscar o outro processo
+            <input id="plk-q" type="search" value="${esc(lm.q)}" placeholder="Nome, número CNJ, cliente ou parte" class="${INPUT} mt-1" autocomplete="off" />
+          </label>
+          ${picked ? `<p class="mt-3 text-sm text-brand-navy">Selecionado: <b>${esc(picked.title)}</b> <span class="text-xs text-brand-slate">${esc(picked.cnj_number || "")}</span></p>` : ""}
+          <div id="plk-results" class="mt-3">${linkResultsHtml()}</div>
+          <p id="plk-error" class="mt-3 text-sm text-rose-700 ${lm.error ? "" : "hidden"}">${esc(lm.error || "")}</p>
+          <div class="mt-5 flex flex-wrap items-center gap-3">
+            <button type="button" data-proc="link-save" class="btn-primary">Vincular</button>
+            <button type="button" data-proc="link-cancel" class="text-sm text-brand-slate underline">Cancelar</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderLinkModal() {
+    const host = $("proc-lmodal");
+    if (!host) return;
+    host.innerHTML = st.lmodal ? linkModalHtml() : "";
+    if (st.lmodal) {
+      const q = $("plk-q");
+      if (q) { q.focus(); const n = q.value.length; q.setSelectionRange(n, n); }
+    }
+  }
+
+  function setLinkError(text) {
+    if (st.lmodal) st.lmodal.error = text;
+    const el = $("plk-error");
+    if (el) { el.textContent = text || ""; el.classList.toggle("hidden", !text); }
+  }
+
+  function openLinkModal() {
+    if (!st.detail) return;
+    st.lmodal = { rel: "tem_derivado", q: "", picked: null, error: null };
+    renderLinkModal();
+  }
+
+  // Vincula p (processo aberto) com o processo escolhido, conforme a relação marcada.
+  // Devolve { process_id, related_id, kind } ou { error }.
+  function planLink(curId, otherId, rel) {
+    if (otherId == null) return { error: "Escolha o outro processo na lista." };
+    if (linkedWith(curId).has(otherId)) return { error: "Esses dois processos já estão vinculados." };
+    if (rel === "conexo") return { process_id: Math.min(curId, otherId), related_id: Math.max(curId, otherId), kind: "conexo" };
+    const principalIsCur = rel === "tem_derivado" || rel === "tem_apenso";
+    const kind = rel === "tem_apenso" || rel === "apenso_de" ? "apenso" : "derivado";
+    const parent = principalIsCur ? curId : otherId;
+    const child = principalIsCur ? otherId : curId;
+    const { parentOf } = linkIdx();
+    if (parentOf.has(child)) {
+      return { error: `“${procTitleOf(child)}” já é derivado ou apenso de “${procTitleOf(parentOf.get(child).id)}”. Cada processo só pode ter um principal: desvincule o anterior antes.` };
+    }
+    if (linkRoot(parent) === child) {
+      return { error: "Esse vínculo criaria um ciclo entre os processos (o principal acabaria sendo derivado dele mesmo)." };
+    }
+    return { process_id: parent, related_id: child, kind };
+  }
+
+  function linkFriendly(e) {
+    const msg = e?.message || String(e);
+    if (/ciclo/i.test(msg)) return "Esse vínculo criaria um ciclo entre os processos.";
+    if (/one_parent|pair_uidx|duplicate key/i.test(msg)) return "Esses processos já estão vinculados, ou o processo já tem um principal.";
+    if (/relation .*process_links|does not exist/i.test(msg)) return "A árvore processual ainda não está disponível neste ambiente.";
+    return "Não foi possível vincular: " + msg;
+  }
+
+  async function reloadLinks() {
+    try {
+      st.links = await fetchAll(() => db.from("process_links").select("id,process_id,related_id,kind").order("id"));
+    } catch (e) {
+      st.links = [];
+    }
+    linkCache.idx = null;
+  }
+
+  async function saveLink() {
+    const lm = st.lmodal;
+    const cur = st.detail?.process;
+    if (!lm || !cur) return;
+    const plan = planLink(cur.id, lm.picked, lm.rel);
+    if (plan.error) return setLinkError(plan.error);
+    const btn = document.querySelector('[data-proc="link-save"]');
+    if (btn) btn.disabled = true;
+    try {
+      const { error } = await db.from("process_links").insert({ process_id: plan.process_id, related_id: plan.related_id, kind: plan.kind });
+      if (error) throw error;
+      st.lmodal = null;
+      renderLinkModal();
+      await reloadLinks();
+      render();
+      flash("Processos vinculados.");
+    } catch (e) {
+      if (btn) btn.disabled = false;
+      setLinkError(linkFriendly(e));
+    }
+  }
+
+  async function removeLink(linkId) {
+    if (st.lrm !== linkId) { st.lrm = linkId; return render(); }
+    st.lrm = null;
+    try {
+      const { error } = await db.from("process_links").delete().eq("id", linkId);
+      if (error) throw error;
+      await reloadLinks();
+      render();
+      flash("Vínculo desfeito. Os dois processos continuam cadastrados.");
+    } catch (e) {
+      render();
+      flash("Não foi possível desfazer o vínculo: " + (e.message || e), "error");
+    }
+  }
+
   // --------------------------------------------------------------------------
   // Apoio: atividades, prazos e horas
   // --------------------------------------------------------------------------
@@ -290,8 +613,8 @@
   const ACT_KINDS = {
     prazo: { label: "Prazo", done: "Prazo concluído", badge: "bg-rose-50 text-rose-700 border-rose-200" },
     audiencia: { label: "Audiência", done: "Audiência concluída", badge: "bg-violet-50 text-violet-700 border-violet-200" },
-    evento: { label: "Evento", done: "Evento concluído", badge: "bg-sky-50 text-sky-700 border-sky-200" },
-    tarefa: { label: "Tarefa", done: "Tarefa concluída", badge: "bg-slate-50 text-slate-700 border-slate-200" },
+    evento: { label: "Evento", done: "Evento concluído", badge: "act-badge-evento" },
+    tarefa: { label: "Tarefa", done: "Tarefa concluída", badge: "act-badge-tarefa" },
   };
   const ACT_STATUS = { a_fazer: "A fazer", em_andamento: "Em andamento", concluida: "Concluída", cancelada: "Cancelada" };
   const PRIORITIES = { alta: "Alta", media: "Média", baixa: "Baixa" };
@@ -325,8 +648,11 @@
   // Em cada dia, o prazo vem primeiro; depois as demais por horário.
   const kindRank = (k) => (k === "prazo" ? 0 : 1);
   const timeKey = (a) => (a.due_time ? String(a.due_time).slice(0, 5) : "");
-  const dayCmp = (a, b) => kindRank(a.kind) - kindRank(b.kind) || (timeKey(a) < timeKey(b) ? -1 : timeKey(a) > timeKey(b) ? 1 : a.id - b.id);
+  // Concluída (ou cancelada) desce para o fim da fila: abertas primeiro, depois as já resolvidas.
+  const closedRank = (a) => (a.status === "a_fazer" || a.status === "em_andamento" ? 0 : 1);
+  const dayCmp = (a, b) => closedRank(a) - closedRank(b) || kindRank(a.kind) - kindRank(b.kind) || (timeKey(a) < timeKey(b) ? -1 : timeKey(a) > timeKey(b) ? 1 : a.id - b.id);
   const actCmp = (a, b) => (a.due_date < b.due_date ? -1 : a.due_date > b.due_date ? 1 : dayCmp(a, b));
+  const actCmpDoneLast = (a, b) => closedRank(a) - closedRank(b) || actCmp(a, b);
   const OPEN_ST = ["a_fazer", "em_andamento"];
   const isOpenSt = (a) => OPEN_ST.includes(a.status);
   const midnightDate = () => new Date(todayISO() + "T00:00:00");
@@ -351,6 +677,14 @@
     const h = Math.floor(m / 60);
     const r = m % 60;
     return h ? (r ? `${h}h${String(r).padStart(2, "0")}` : `${h}h`) : `${r}min`;
+  }
+  // Máscara da duração: só números viram H:MM ou HH:MM (os dois pontos entram sozinhos; 130 vira 1:30).
+  // Se a pessoa digita letras (1h30, 45min), o texto fica como ela escreveu.
+  function maskDur(text) {
+    const d = String(text || "").replace(/\D/g, "").replace(/^0+/, "").slice(0, 4);
+    if (!d) return /\d/.test(String(text || "")) ? "0:00" : "";
+    const pd = d.padStart(3, "0");
+    return pd.slice(0, -2) + ":" + pd.slice(-2);
   }
   // Aceita "1:30", "01:30", "1h30", "2h" e "45min".
   function parseDuration(text) {
@@ -384,9 +718,10 @@
     if (st.listView === "pastas") return foldersGridHtml();
     const rows = filtered();
     const acts = openActsByProc();
+    const ordered = treeOrder(rows);
     const pages = Math.max(1, Math.ceil(rows.length / PAGE_SIZE));
     if (st.page >= pages) st.page = pages - 1;
-    const slice = rows.slice(st.page * PAGE_SIZE, (st.page + 1) * PAGE_SIZE);
+    const slice = ordered.slice(st.page * PAGE_SIZE, (st.page + 1) * PAGE_SIZE);
     const respOpts =
       `<option value="">Todos os responsáveis</option><option value="__mine" ${st.fResp === "__mine" ? "selected" : ""}>Meus processos</option>` +
       st.people.map((p) => `<option value="${esc(p.id)}" ${st.fResp === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("") +
@@ -399,11 +734,12 @@
       `<option value="">Todas as pastas</option><option value="__none" ${st.fFolder === "__none" ? "selected" : ""}>Sem pasta</option>` +
       st.folders.map((f) => `<option value="${esc(f.id)}" ${st.fFolder === String(f.id) ? "selected" : ""}>${esc(f.name)}</option>`).join("");
     const body = slice.length
-      ? slice.map((r) => `
-          <tr class="border-t border-slate-100 hover:bg-slate-50 cursor-pointer" data-proc-open="${r.id}">
-            <td class="px-3 py-2 align-top">
-              <p class="text-sm font-medium text-brand-navy">${esc(r.title)}</p>
+      ? slice.map(({ r, depth, kind }) => `
+          <tr class="border-t border-slate-100 hover:bg-slate-50 cursor-pointer ${depth ? "bg-slate-50/60" : ""}" data-proc-open="${r.id}">
+            <td class="px-3 py-2 align-top" ${depth ? `style="padding-left:${12 + depth * 22}px"` : ""}>
+              <p class="text-sm font-medium text-brand-navy">${depth ? `<span class="text-brand-slate font-normal">↳</span> ` : ""}${esc(r.title)}${depth && kind ? ` ${linkChip(kind)}` : ""}</p>
               <p class="text-xs text-brand-slate">${r.kind === "caso" ? "Caso" + (r.cnj_number ? " · " + esc(r.cnj_number) : "") : esc(r.cnj_number || "Sem número")}${r.status !== "ativo" ? ` · ${esc(STATUS[r.status])}` : ""}</p>
+              ${listLinkNotes(r, depth)}
             </td>
             <td class="px-3 py-2 align-top text-sm">${esc(r.client_name || "—")}${folderLink(r)}</td>
             <td class="px-3 py-2 align-top text-sm">${esc(r.action_type || "—")}${r.subject ? `<p class="text-xs text-brand-slate">${esc(r.subject)}</p>` : ""}${r.court ? `<p class="text-xs text-brand-slate">${esc(r.court)}</p>` : ""}</td>
@@ -573,8 +909,9 @@
       <div class="flex flex-wrap items-start gap-3 mb-4">
         <div class="min-w-0">
           <h2 class="font-heading text-lg font-semibold text-brand-navy">${esc(p.title)}</h2>
-          <p class="text-sm text-brand-slate">${esc(KINDS[p.kind] || "Processo")}${p.kind === "caso" ? (p.cnj_number ? ` · ${esc(p.cnj_number)}` : "") : ` · ${esc(p.cnj_number || "Sem número")}`} · ${esc(STATUS[p.status] || p.status)}${p.instance ? ` · ${esc(p.instance)}` : ""}</p>
-          <p class="text-sm text-brand-slate">Cliente: ${esc(p.client_name || "—")}${p.folder_id ? ` · Pasta: <button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : ""} · Responsável: ${esc(personName(p.responsible_id) || "—")}</p>
+          ${parentLineHtml(p)}
+          <p class="text-sm text-brand-slate">${esc(KINDS[p.kind] || "Processo")}${p.cnj_number ? ` · <button type="button" data-copy-cnj="${esc(p.cnj_number)}" title="Clique para copiar o número" class="underline decoration-dotted hover:text-brand-navy select-all">${esc(p.cnj_number)}</button>` : (p.kind === "caso" ? "" : " · Sem número")} · ${esc(STATUS[p.status] || p.status)}${p.instance ? ` · ${esc(p.instance)}` : ""}</p>
+          <p class="text-sm text-brand-slate">Cliente: ${p.client_name && p.folder_id ? `<button type="button" data-proc-folder="${esc(p.folder_id)}" title="Abrir a pasta do cliente" class="underline hover:text-brand-navy">${esc(p.client_name)}</button>` : esc(p.client_name || "—")}${p.folder_id ? ` · Pasta: <button type="button" data-proc-folder="${esc(p.folder_id)}" class="underline">${esc(folderName(p))}</button>` : ""} · Responsável: ${esc(personName(p.responsible_id) || "—")}</p>
         </div>
         <div class="flex items-center gap-2 sm:ml-auto">
           <details class="relative" data-proc-menu>
@@ -589,11 +926,12 @@
           <button type="button" data-proc="edit" class="text-sm underline text-brand-navy">Editar</button>
         </div>
       </div>
-      <div class="flex gap-2 mb-4 overflow-x-auto">${tabBtn("resumo", "Resumo")}${tabBtn("atividades", "Atividades", open.length || "")}${tabBtn("historico", "Histórico", d.history.length || "")}${tabBtn("timesheet", "Timesheet", totalMin ? fmtMin(totalMin) : "")}</div>`;
+      <div class="flex gap-2 mb-4 overflow-x-auto">${tabBtn("resumo", "Resumo")}${tabBtn("atividades", "Atividades", open.length || "")}${tabBtn("historico", "Histórico", d.history.length || "")}${tabBtn("timesheet", "Timesheet", totalMin ? fmtMin(totalMin) : "")}${window.pubProcessShell ? tabBtn("publicacoes", "Publicações", d.pubOpen || "") : ""}</div>`;
     let body;
     if (st.tab === "atividades") body = activitiesHtml(d);
     else if (st.tab === "historico") body = historyHtml(d);
     else if (st.tab === "timesheet") body = timesheetHtml(d);
+    else if (st.tab === "publicacoes" && window.pubProcessShell) { body = window.pubProcessShell(p); setTimeout(() => window.pubProcessLoad && window.pubProcessLoad(p), 0); }
     else body = summaryHtml(d);
     return header + body;
   }
@@ -645,6 +983,7 @@
               ${parties}
             </div>
           </div>
+          ${linksCardHtml(p)}
         </div>
         <div class="space-y-4">
           <div class="card">
@@ -669,7 +1008,7 @@
     const open = d.activities.filter(isOpenSt).sort(byDue);
     const done = d.activities.filter((a) => !isOpenSt(a)).sort((a, b) => b.due_date.localeCompare(a.due_date));
     // Quem acabou de concluir continua vendo a atividade (riscada) em "Em aberto" até o fim do dia.
-    const openShown = d.activities.filter((a) => isOpenSt(a) || doneToday(a)).sort(byDue);
+    const openShown = d.activities.filter((a) => isOpenSt(a) || doneToday(a)).sort(actCmpDoneLast);
     const list = st.actFilter === "concluidas" ? done : openShown;
     const seg = (k, l) => `<button type="button" data-act-filter="${k}" class="px-3 py-1.5 text-sm rounded-full ${st.actFilter === k ? "bg-brand-navy text-white" : "text-brand-slate hover:bg-slate-100"}">${l}</button>`;
     const rows = list.length
@@ -707,7 +1046,7 @@
     const form = `<div class="mb-4"><button type="button" data-proc="ts-add" class="btn-primary">+ Lançar horas</button></div>`;
     const rows = d.timesheets.length
       ? d.timesheets.map((x) => `
-        <tr class="border-t border-slate-100 align-top">
+        <tr class="border-t border-slate-100 align-top cursor-pointer hover:bg-slate-50" data-ts-edit="${x.id}" title="Abrir este lançamento">
           <td class="px-3 py-2 text-sm whitespace-nowrap">${esc(formatDateBR(x.work_date))}</td>
           <td class="px-3 py-2 text-sm">${esc(personName(x.user_id) || "—")}</td>
           <td class="px-3 py-2 text-sm">${x.kind ? `<span class="block text-xs text-brand-slate">${esc(x.kind)}</span>` : ""}${esc(x.description)}</td>
@@ -797,12 +1136,18 @@
   function openActFormNow(id, kind, ctx) {
     const where = ctx?.ctx || "detail";
     const pid = ctx && "processId" in ctx ? ctx.processId : st.openId;
-    const extra = { after: ctx?.after || null, procTitle: ctx?.procTitle || "", backTo: ctx?.backTo || null };
+    const extra = { after: ctx?.after || null, procTitle: ctx?.procTitle || "", backTo: ctx?.backTo || null, parentId: ctx?.parentId || null, parentTitle: ctx?.parentTitle || "", parentBack: ctx?.parentBack || null };
     if (id == null) {
-      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, participants: [], notes: "", kanban_column_id: ctx?.kbColumn || kbDefaultCol() }, error: null };
+      st.amodal = { id: null, ctx: where, process_id: pid, ...extra, draft: { kind: kind || "tarefa", title: "", due_date: ctx?.date || todayISO(), due_time: "", end_time: "", end_date: "", priority: "", alert_days: 0, location: "", status: "a_fazer", responsible_id: currentUser?.id || null, reviewer_id: null, series_id: null, participants: [], notes: "", kanban_column_id: ctx?.kbColumn || kbDefaultCol() }, error: null };
     } else {
-      const a = ctx?.act || st.detail?.activities.find((x) => x.id === id);
+      let a = ctx?.act || st.detail?.activities.find((x) => x.id === id);
       if (!a) return;
+      if (a.reviewer_id === undefined || a.series_id === undefined) {
+        // linha veio de uma lista que não traz o revisor nem a série: busca antes de abrir, para o campo aparecer e não apagar o valor ao salvar
+        return db.from("process_activities").select("reviewer_id,series_id").eq("id", id).single()
+          .then(({ data }) => openActFormNow(id, kind, { ...(ctx || {}), act: { ...a, reviewer_id: data?.reviewer_id || null, series_id: data?.series_id || null } }))
+          .catch(() => {});
+      }
       st.amodal = { id, ctx: where, process_id: a.process_id, prev: a, ...extra, draft: { ...a, due_time: a.due_time ? String(a.due_time).slice(0, 5) : "", end_time: a.end_time ? String(a.end_time).slice(0, 5) : "", end_date: a.end_date || "", priority: a.priority || "", participants: a.participants || [] }, created_by: a.created_by, error: null };
     }
     renderActModal();
@@ -817,12 +1162,22 @@
     const respOpts = `<option value=""></option><option value="@contencioso" ${isShared ? "selected" : ""}>Contencioso (caixa compartilhada)</option>` + st.people.map((p) => `<option value="${esc(p.id)}" ${d.responsible_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
     const parts = st.people.map((p) => `<label class="flex items-center gap-2 text-sm text-brand-navy"><input type="checkbox" data-af-part="${esc(p.id)}" ${d.participants.includes(p.id) ? "checked" : ""} />${esc(p.full_name || "—")}</label>`).join("");
     const extra = d.kind === "prazo" ? "hidden" : "";
+    const recurHtml = m.id == null
+      ? `<div data-af-recur class="sm:col-span-2 ${d.kind === "tarefa" ? "" : "hidden"}">
+          <div class="grid sm:grid-cols-2 gap-3">
+            ${fld("Repetir", `<select id="af-recur" class="${INPUT} mt-1"><option value="">Não repetir</option>${Object.entries(RECUR_RULES).map(([key, l]) => `<option value="${key}">${l}</option>`).join("")}</select>`)}
+            <div data-af-recur-end class="hidden">${fld("Repetir até", `<input id="af-recur-end" type="date" class="${INPUT} mt-1" />`)}</div>
+          </div>
+          <p id="af-recur-info" class="text-xs text-brand-slate mt-1"></p>
+        </div>`
+      : d.series_id ? `<p class="sm:col-span-2 text-xs text-brand-slate">Esta tarefa faz parte de uma série que se repete. Ao salvar ou apagar, você escolhe se vale só para esta, para esta e as futuras, ou para todas.</p>` : "";
     return `
       <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="amodal-backdrop">
         <div class="card w-full max-w-xl mt-6" role="dialog" aria-modal="true">
           <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.id == null ? "Adicionar" : "Editar"} <span id="af-heading">${esc(k.label.toLowerCase())}</span></h3>
+          ${m.parentId ? `<p class="mb-3 text-sm rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-brand-slate">Tarefa ligada a: <b class="text-brand-navy">${esc(m.parentTitle || "prazo")}</b></p>` : ""}
           <div class="grid sm:grid-cols-2 gap-3">
-            ${fld("Tipo", `<select id="af-kind" class="${INPUT} mt-1">${Object.entries(ACT_KINDS).map(([key, v]) => `<option value="${key}" ${d.kind === key ? "selected" : ""}>${v.label}</option>`).join("")}</select>`)}
+            ${fld("Tipo", `<select id="af-kind" class="${INPUT} mt-1" ${m.parentId ? "disabled" : ""}>${Object.entries(ACT_KINDS).map(([key, v]) => `<option value="${key}" ${d.kind === key ? "selected" : ""}>${v.label}</option>`).join("")}</select>`)}
             ${fld(m.id == null ? "Situação" : "Situação", `<select id="af-status" class="${INPUT} mt-1">${Object.entries(ACT_STATUS).map(([key, l]) => `<option value="${key}" ${d.status === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
             ${m.ctx !== "detail" ? `<p class="sm:col-span-2 text-sm text-brand-slate">${m.process_id ? `Processo ou caso: <span class="font-medium text-brand-navy">${esc(m.procTitle || "—")}</span> <button type="button" data-proc="act-open-proc" class="underline ml-1">Abrir</button>` : "Atividade avulsa (sem processo)."}</p>` : ""}
             ${fld("Título", `<input id="af-title" type="text" maxlength="1000" value="${esc(d.title)}" placeholder="Ex.: Decisão — prazo para recurso" class="${INPUT} mt-1" />`, "sm:col-span-2")}
@@ -830,9 +1185,11 @@
             <div data-af-extra class="${extra}">${fld("Hora (opcional)", `<input id="af-time" type="time" value="${esc(d.due_time || "")}" class="${INPUT} mt-1" />`)}</div>
             <div data-af-extra class="${extra}">${fld("Hora final (opcional)", `<input id="af-etime" type="time" value="${esc(d.end_time || "")}" class="${INPUT} mt-1" />`)}</div>
             <div data-af-extra class="${extra}">${fld("Termina em (vários dias)", `<input id="af-end" type="date" value="${esc(d.end_date || "")}" class="${INPUT} mt-1" />`)}</div>
+            ${recurHtml}
             ${fld("Prioridade", `<select id="af-prio" class="${INPUT} mt-1"><option value=""></option>${Object.entries(PRIORITIES).map(([key, l]) => `<option value="${key}" ${d.priority === key ? "selected" : ""}>${l}</option>`).join("")}</select>`)}
             ${fld("Alerta (dias antes)", `<input id="af-alert" type="number" min="0" max="365" value="${esc(d.alert_days || 0)}" class="${INPUT} mt-1" />`)}
             ${fld("Responsável", `<select id="af-resp" class="${INPUT} mt-1">${respOpts}</select>`)}
+            ${"reviewer_id" in d ? fld("Revisor (opcional)", `<select id="af-rev" class="${INPUT} mt-1"><option value=""></option>${st.people.map((p) => `<option value="${esc(p.id)}" ${d.reviewer_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("")}</select>`) : ""}
             ${d.kanban_column_id !== undefined && kb.cols.length ? fld("Quadro Kanban", kbSelectHtml(d.kanban_column_id || null, "af-kb", INPUT + " mt-1")) : ""}
             <div data-af-extra class="sm:col-span-2 ${extra}">${fld("Local ou link (opcional)", `<input id="af-loc" type="text" maxlength="300" value="${esc(d.location || "")}" class="${INPUT} mt-1" />`)}</div>
             <details class="sm:col-span-2"><summary class="text-xs text-brand-slate cursor-pointer select-none">Envolver mais pessoas${d.participants.length ? ` (${d.participants.length})` : ""}</summary><div class="grid sm:grid-cols-2 gap-1 mt-2">${parts}</div></details>
@@ -868,7 +1225,9 @@
         const h = $("af-heading");
         if (h) h.textContent = k.label.toLowerCase();
         host.querySelectorAll("[data-af-extra]").forEach((x) => x.classList.toggle("hidden", e.target.value === "prazo"));
+        host.querySelectorAll("[data-af-recur]").forEach((x) => x.classList.toggle("hidden", e.target.value !== "tarefa"));
       }
+      if (e.target.id === "af-recur" || e.target.id === "af-recur-end" || e.target.id === "af-date" || e.target.id === "af-kind") updateRecurInfo(host);
     });
     host.addEventListener("click", (e) => {
       const t = e.target;
@@ -879,7 +1238,22 @@
         case "cm-pick": return cmPick(act.dataset.id);
         case "cm-del": return void deleteComment(Number(act.dataset.id));
         case "act-save": return void saveActivity();
-        case "act-cancel": st.amodal = null; return renderActModal();
+        case "act-cancel": { const pb = st.amodal?.parentBack; st.amodal = null; renderActModal(); if (pb) pb(); return; }
+        case "kid-add": {
+          const m = st.amodal;
+          const a = (m.getAct && m.getAct()) || m.act;
+          const opts = m.opts || {};
+          return openActForm(null, "tarefa", { ctx: m.ctx, processId: a.process_id, procTitle: m.procTitle, backTo: m.backTo, date: a.due_date, after: m.after, parentId: a.id, parentTitle: a.title, parentBack: () => openActDetails((opts.getAct && opts.getAct()) || a, opts) });
+        }
+        case "kid-open": {
+          const m = st.amodal;
+          const kid = Number(act.dataset.id);
+          return void (async () => {
+            const { data, error } = await db.from("process_activities").select("*").eq("id", kid).single();
+            if (error || !data) return;
+            openActDetails(data, { ctx: m.ctx, after: m.after, backTo: m.backTo, procTitle: m.procTitle, toggle: null, getAct: null });
+          })();
+        }
         case "amodal-backdrop": if (t === act) { st.amodal = null; renderActModal(); } return;
         case "act-delete": return void deleteActivity();
         case "act-close": st.amodal = null; return renderActModal();
@@ -906,6 +1280,7 @@
       }
     });
     document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.amodal) { st.amodal = null; renderActModal(); } });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && st.lmodal) { st.lmodal = null; renderLinkModal(); } });
   }
 
   // ---- Comentários da atividade (com @menção de colegas) ----
@@ -940,6 +1315,53 @@
     if (m.comments === false) return `<p class="text-xs text-brand-slate">Comentários indisponíveis no momento.</p>`;
     if (!m.comments.length) return `<p class="text-xs text-brand-slate">Nenhum comentário ainda.</p>`;
     return m.comments.map((c) => commentItemHtml(m, c)).join("");
+  }
+
+  // Tarefas ligadas a um prazo ou evento (ex.: o advogado tem o prazo e delega uma tarefa ao estagiário).
+  const PARENT_KINDS = ["prazo", "evento", "audiencia"];
+
+  function kidsListHtml(m) {
+    if (m.kids === false) return `<p class="text-sm text-brand-slate">Não foi possível carregar as tarefas deste item.</p>`;
+    if (!m.kids || !m.kids.length) return "";
+    const done = m.kids.filter((x) => x.status === "concluida").length;
+    return `<p class="text-xs text-brand-slate mb-1">${done} de ${m.kids.length} ${m.kids.length === 1 ? "tarefa concluída" : "tarefas concluídas"}</p>
+      <ul class="divide-y divide-slate-100 border border-slate-200 rounded-lg">${m.kids.map((x) => {
+        const fin = x.status === "concluida" || x.status === "cancelada";
+        return `<li><button type="button" data-proc="kid-open" data-id="${x.id}" class="w-full text-left px-3 py-2 hover:bg-slate-50">
+          <p class="text-sm ${fin ? "line-through text-brand-slate" : "text-brand-navy"}">${esc(x.title)}</p>
+          <p class="text-xs text-brand-slate">${esc(formatDateBR(x.due_date))} · ${esc(x.responsible_id ? personName(x.responsible_id) || "—" : "Sem responsável")} · ${esc(ACT_STATUS[x.status] || x.status)}</p>
+        </button></li>`;
+      }).join("")}</ul>`;
+  }
+
+  function kidsSectionHtml(m, a) {
+    if (!m.id || !PARENT_KINDS.includes(a.kind)) return "";
+    const lbl = (ACT_KINDS[a.kind]?.label || "item").toLowerCase();
+    const fem = a.kind === "audiencia";
+    return `<div class="mt-5 border-t border-slate-200 pt-4" id="kids-section">
+      ${m.kids && m.kids.length ? `<h4 class="text-sm font-semibold text-brand-navy mb-2">Tarefas ${fem ? "desta" : "deste"} ${esc(lbl)}</h4>` : ""}
+      <div id="kids-list">${kidsListHtml(m)}</div>
+      <button type="button" data-proc="kid-add" class="${m.kids && m.kids.length ? "mt-3 " : ""}text-sm underline text-brand-navy">+ Tarefa para ${fem ? "esta" : "este"} ${esc(lbl)}</button>
+    </div>`;
+  }
+
+  function renderKids() {
+    const m = st.amodal;
+    const el = $("kids-section");
+    if (m && m.view === "detail" && el) el.outerHTML = kidsSectionHtml(m, (m.getAct && m.getAct()) || m.act);
+  }
+
+  async function loadKids(m) {
+    if (!m || !m.id) return;
+    try {
+      const { data, error } = await db.from("process_activities").select("id,title,due_date,status,responsible_id").eq("parent_id", m.id).order("due_date").order("id");
+      if (error) throw error;
+      m.kids = data || [];
+    } catch (e) {
+      console.warn("Tarefas do prazo:", e);
+      m.kids = false;
+    }
+    if (st.amodal === m) renderKids();
   }
 
   function commentsSectionHtml(m) {
@@ -1094,6 +1516,8 @@
             ${dd("Data", when)}
             ${dd("Horário", hours)}
             ${dd("Responsável", esc(resp))}
+            ${dd("Revisor", a.reviewer_id ? esc(personName(a.reviewer_id) || "—") : "")}
+            ${dd("Executado por", a.executor_id && a.executor_id !== a.responsible_id ? esc(personName(a.executor_id) || "—") : "")}
             ${dd("Envolvidos", others.length ? esc(others.join(", ")) : "")}
             ${dd("Prioridade", a.priority ? esc(PRIORITIES[a.priority] || a.priority) : "")}
             ${dd("Alerta", a.alert_days ? `${esc(a.alert_days)} ${a.alert_days === 1 ? "dia" : "dias"} antes` : "")}
@@ -1103,6 +1527,7 @@
             ${a.notes ? `<div class="sm:col-span-2"><dt class="text-xs text-brand-slate">Observações</dt><dd class="text-sm text-brand-navy mt-0.5 whitespace-pre-wrap break-words">${esc(a.notes)}</dd></div>` : ""}
           </dl>
           ${m.extra ? m.extra() : ""}
+          ${kidsSectionHtml(m, a)}
           ${commentsSectionHtml(m)}
           <div class="mt-5 flex flex-wrap items-center gap-3">
             <button type="button" data-proc="act-edit" class="btn-primary">Editar</button>
@@ -1115,9 +1540,12 @@
 
   // ctx: { ctx: "detail"|"agenda", after, backTo, procTitle, toggle(id), getAct() }
   function openActDetails(a, ctx) {
-    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null, extra: ctx?.extra || null, onMove: ctx?.onMove || null, comments: null, cmDraft: "", cmDelArm: null };
+    const own = !!ctx?.extra; // o Kanban traz o próprio seletor de coluna; nos demais, o padrão
+    st.amodal = { view: "detail", id: a.id, act: a, ctx: ctx?.ctx || "detail", process_id: a.process_id, after: ctx?.after || null, backTo: ctx?.backTo || null, procTitle: ctx?.procTitle || "", toggle: ctx?.toggle || null, getAct: ctx?.getAct || null, extra: ctx?.extra || actColExtra, onMove: ctx?.onMove || actColMove, comments: null, cmDraft: "", cmDelArm: null, kids: null, opts: ctx || {} };
     renderActModal();
     loadComments(st.amodal);
+    if (PARENT_KINDS.includes(a.kind)) loadKids(st.amodal);
+    if (!own) actColLoad(a.id);
   }
 
   function renderActModal() {
@@ -1130,6 +1558,59 @@
     wireActModal(host);
     host.innerHTML = !st.amodal ? "" : st.amodal.view === "detail" ? actDetailHtml() : actModalHtml();
     if (st.amodal && st.amodal.view !== "detail") $("af-title")?.focus();
+  }
+
+  // ---- Recorrência de tarefa (como no Astrea): cria uma tarefa em cada data, até o dia final ----
+  const RECUR_RULES = {
+    daily: "Repetir todos os dias",
+    weekdays: "Repetir de segunda a sexta",
+    weekly: "Repetir toda semana",
+    monthly: "Repetir todo mês",
+    yearly: "Repetir todo ano",
+    biweekly: "Repetir a cada 2 semanas",
+    quarterly: "Repetir a cada 3 meses",
+    semiannual: "Repetir a cada 6 meses",
+  };
+  const RECUR_MAX = 400;
+
+  // Datas (AAAA-MM-DD) da série, começando na data da tarefa. Mês sem o dia (ex.: 31) usa o último dia do mês.
+  function recurDates(start, rule, end) {
+    const out = [];
+    const [y, m, d] = start.split("-").map(Number);
+    if (["daily", "weekdays", "weekly", "biweekly"].includes(rule)) {
+      const step = rule === "weekly" ? 7 : rule === "biweekly" ? 14 : 1;
+      for (let i = 0; i < 4000; i++) {
+        const dt = new Date(y, m - 1, d + i * step);
+        const iso = toISODate(dt);
+        if (iso > end) break;
+        if (rule === "weekdays" && i > 0 && (dt.getDay() === 0 || dt.getDay() === 6)) continue;
+        out.push(iso);
+        if (out.length > RECUR_MAX) break;
+      }
+      return out;
+    }
+    const months = rule === "monthly" ? 1 : rule === "quarterly" ? 3 : rule === "semiannual" ? 6 : 12;
+    for (let i = 0; i < 4000; i++) {
+      const first = new Date(y, m - 1 + i * months, 1);
+      const last = new Date(first.getFullYear(), first.getMonth() + 1, 0).getDate();
+      const iso = toISODate(new Date(first.getFullYear(), first.getMonth(), Math.min(d, last)));
+      if (iso > end) break;
+      out.push(iso);
+      if (out.length > RECUR_MAX) break;
+    }
+    return out;
+  }
+
+  function updateRecurInfo(host) {
+    const rule = $("af-recur")?.value || "";
+    host.querySelectorAll("[data-af-recur-end]").forEach((x) => x.classList.toggle("hidden", !rule));
+    const info = $("af-recur-info");
+    if (!info) return;
+    const start = $("af-date")?.value;
+    const end = $("af-recur-end")?.value;
+    if (!rule || !start || !end || end < start) { info.textContent = ""; return; }
+    const dates = recurDates(start, rule, end);
+    info.textContent = dates.length > RECUR_MAX ? `Muitas repetições (máximo de ${RECUR_MAX}). Escolha uma data final mais próxima.` : dates.length < 2 ? "Com essa data final só haveria uma tarefa. Escolha uma data final mais adiante." : `Serão criadas ${dates.length} tarefas, de ${formatDateBR(dates[0])} até ${formatDateBR(dates[dates.length - 1])}.`;
   }
 
   function readActForm() {
@@ -1146,7 +1627,13 @@
     const alert = Math.max(0, Math.min(365, parseInt(v("af-alert"), 10) || 0));
     const endDate = kind === "prazo" ? "" : v("af-end");
     if (endDate && endDate < v("af-date")) return { error: "A data final não pode ser antes da data inicial." };
+    const recurRule = kind === "tarefa" && $("af-recur") ? v("af-recur") : "";
+    if (recurRule) {
+      if (!v("af-recur-end")) return { error: "Informe até quando a tarefa se repete." };
+      if (v("af-recur-end") < v("af-date")) return { error: "A data final da repetição não pode ser antes da data da tarefa." };
+    }
     return {
+      recur: recurRule ? { rule: recurRule, end: v("af-recur-end") } : null,
       row: {
         kind, title, due_date: v("af-date"),
         priority: nul(v("af-prio")),
@@ -1157,6 +1644,7 @@
         alert_days: alert, status: v("af-status") || "a_fazer",
         responsible_id: resp, responsible_label: toShared ? "contencioso" : null, participants, notes: nul(v("af-notes")),
         ...($("af-kb") ? { kanban_column_id: v("af-kb") || null } : {}),
+        ...($("af-rev") ? { reviewer_id: v("af-rev") || null } : {}),
       },
     };
   }
@@ -1165,8 +1653,18 @@
   // Formulário (criar / editar)
   // --------------------------------------------------------------------------
 
-  function openForm(id, folder) {
-    if (id == null) {
+  function openForm(id, folder, link) {
+    if (id == null && link && st.detail) {
+      // Novo processo derivado: já nasce com cliente, pasta, responsável, assunto e partes do principal.
+      const p = st.detail.process;
+      st.modal = {
+        id: null,
+        draft: { status: "ativo", kind: "processo", responsible_id: p.responsible_id || currentUser?.id || null, folder: folderName(p), client_name: p.client_name || "", title: p.title || "", subject: p.subject || "" },
+        parties: st.detail.parties.length ? st.detail.parties.map((x) => ({ name: x.name, role: x.role || "", is_client: !!x.is_client })) : [{ name: "", role: "", is_client: false }],
+        error: null,
+        link: { parentId: p.id, kind: "derivado" },
+      };
+    } else if (id == null) {
       const f = folder || null;
       const client = f ? (st.list.find((r) => String(r.folder_id) === String(f.id) && r.client_name) || {}).client_name || "" : "";
       st.modal = { id: null, draft: { status: "ativo", kind: "processo", responsible_id: currentUser?.id || null, folder: f ? f.name : "", client_name: client }, parties: [{ name: "", role: "", is_client: false }], error: null };
@@ -1191,13 +1689,18 @@
     const fld = (label, inner, cls = "") => `<label class="text-xs text-brand-slate block ${cls}">${label}${inner}</label>`;
     const t = (id, v, max, ph = "") => `<input id="${id}" type="text" maxlength="${max}" value="${esc(v)}" placeholder="${esc(ph)}" class="${INPUT} mt-1" />`;
     const respOpts = `<option value=""></option>` + st.people.map((p) => `<option value="${esc(p.id)}" ${d.responsible_id === p.id ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("");
-    const respField = isAdmin() || m.id == null
-      ? fld("Responsável", `<select id="pf-resp" class="${INPUT} mt-1" ${!isAdmin() && m.id == null ? "disabled" : ""}>${respOpts}</select>`)
-      : fld("Responsável (só administradores trocam)", `<input type="text" value="${esc(personName(d.responsible_id))}" class="${INPUT} mt-1 bg-slate-50" disabled />`);
+    const respField = fld("Responsável", `<select id="pf-resp" class="${INPUT} mt-1">${respOpts}</select>`);
     return `
       <div class="fixed inset-0 z-50 bg-black/40 flex items-start justify-center overflow-y-auto p-4" data-proc="modal-backdrop">
         <div class="card w-full max-w-3xl mt-6" role="dialog" aria-modal="true">
-          <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.id == null ? "Novo processo ou caso" : "Editar " + (d.kind === "caso" ? "caso" : "processo")}</h3>
+          <h3 class="font-heading text-base font-semibold text-brand-navy mb-4">${m.link ? "Novo processo vinculado" : m.id == null ? "Novo processo ou caso" : "Editar " + (d.kind === "caso" ? "caso" : "processo")}</h3>
+          ${m.link ? `<div class="mb-4 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2 text-sm text-violet-900">
+            <p>Será vinculado a: <b>${esc(procTitleOf(m.link.parentId))}</b></p>
+            <label class="text-xs block mt-2">Tipo de vínculo
+              <select id="pf-linkkind" class="${INPUT} mt-1">${[["derivado", "Derivado (recurso, incidente, cumprimento…)"], ["apenso", "Apenso"], ["conexo", "Conexo / relacionado"]].map(([k, l]) => `<option value="${k}" ${m.link.kind === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select>
+            </label>
+            <p class="text-xs mt-2">Já vieram copiados do principal: cliente, pasta, responsável, assunto, título e partes. Ajuste o que for diferente (número, ação, foro, partes do recurso).</p>
+          </div>` : ""}
           <datalist id="dl-clients">${[...new Set(st.list.map((r) => r.client_name).filter(Boolean))].sort((a, b) => a.localeCompare(b, "pt-BR")).map((n) => `<option value="${esc(n)}"></option>`).join("")}</datalist>
           <datalist id="dl-folders">${st.folders.map((f) => `<option value="${esc(f.name)}"></option>`).join("")}</datalist>
           <datalist id="dl-actions">${st.actions.map((a) => `<option value="${esc(a.name)}"></option>`).join("")}</datalist>
@@ -1368,11 +1871,19 @@
         const { error } = await db.from("process_parties").insert(r.parties.map((x) => ({ ...x, process_id: id })));
         if (error) throw error;
       }
+      let linkMsg = "";
+      if (m.id == null && m.link) {
+        const kind = $("pf-linkkind")?.value || m.link.kind;
+        const a = m.link.parentId;
+        const lrow = kind === "conexo" ? { process_id: Math.min(a, id), related_id: Math.max(a, id), kind } : { process_id: a, related_id: id, kind };
+        const { error } = await db.from("process_links").insert(lrow);
+        linkMsg = error ? " Mas não foi possível criar o vínculo: " + linkFriendly(error) + " Use “Vincular processo existente” para ligar depois." : "";
+      }
       st.modal = null;
       renderModal();
       await loadList();
-      await openProcess(id, st.tab);
-      flash("Processo salvo.");
+      await openProcess(id, m.link ? "resumo" : st.tab);
+      flash(m.link && !linkMsg ? "Processo criado e vinculado." : "Processo salvo." + linkMsg);
     } catch (e) {
       if (btn) btn.disabled = false;
       setModalError(friendly(e));
@@ -1448,6 +1959,43 @@
     if (error) throw error;
   }
 
+  // Campos que a edição de uma série pode levar para as outras tarefas (data, situação e coluna do Kanban ficam só na tarefa aberta).
+  const SERIES_SHARED = ["title", "priority", "alert_days", "location", "responsible_id", "responsible_label", "participants", "notes", "due_time", "end_time"];
+
+  function seriesSharedChanged(row, prev) {
+    if (!prev) return false;
+    const norm1 = (k, v) => (k === "due_time" || k === "end_time" ? (v ? String(v).slice(0, 5) : null) : v === undefined || v === "" ? null : v);
+    return SERIES_SHARED.some((k) => JSON.stringify(norm1(k, row[k])) !== JSON.stringify(norm1(k, prev[k])));
+  }
+
+  async function seriesRows(sid) {
+    const { data, error } = await db.from("process_activities").select("id,due_date,status").eq("series_id", sid).order("due_date").order("id").limit(1000);
+    if (error) throw error;
+    return data || [];
+  }
+
+  // Pergunta o alcance (só esta / esta e as futuras / todas), como o Astrea. Devolve "one", "future", "all" ou null (cancelou).
+  function askSeriesScope({ title, action, counts, labels, note, danger }) {
+    return new Promise((resolve) => {
+      const ov = document.createElement("div");
+      ov.className = "fixed inset-0 bg-black/40 flex items-start justify-center p-4"; ov.style.zIndex = "70";
+      const opt = (v, text, n, checked) => `<label class="flex items-start gap-3 py-1.5 text-sm text-brand-navy cursor-pointer"><input type="radio" name="ss-scope" value="${v}" ${checked ? "checked" : ""} class="mt-1" /><span>${esc(text)}${n != null ? ` <span class="text-brand-slate">(${n})</span>` : ""}</span></label>`;
+      ov.innerHTML = `<div class="card w-full max-w-md mt-24" role="dialog" aria-modal="true" aria-label="${esc(title)}">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-3">${esc(title)}</h3>
+        ${opt("one", labels.one, null, true)}${opt("future", labels.future, counts.future, false)}${opt("all", labels.all, counts.all, false)}
+        ${note ? `<p class="text-xs text-brand-slate mt-2">${esc(note)}</p>` : ""}
+        <div class="mt-4 flex items-center gap-3"><button type="button" id="ss-ok" class="${danger ? "px-4 py-2 rounded-full text-sm font-medium" : "btn-primary"}" ${danger ? 'style="background:#BE123C;color:#fff"' : ""}>${esc(action)}</button><button type="button" id="ss-no" class="text-sm text-brand-slate underline">Cancelar</button></div>
+      </div>`;
+      const done = (v) => { ov.remove(); resolve(v); };
+      ov.addEventListener("click", (e) => { if (e.target === ov) done(null); });
+      ov.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.stopPropagation(); done(null); } });
+      ov.querySelector("#ss-no").addEventListener("click", () => done(null));
+      ov.querySelector("#ss-ok").addEventListener("click", () => done(ov.querySelector('input[name="ss-scope"]:checked')?.value || "one"));
+      document.body.appendChild(ov);
+      ov.querySelector("#ss-ok").focus();
+    });
+  }
+
   async function saveActivity() {
     const m = st.amodal;
     const r = readActForm();
@@ -1456,6 +2004,7 @@
     if (btn) btn.disabled = true;
     try {
       const row = r.row;
+      if (m.id == null && m.parentId) row.parent_id = m.parentId;
       const prev = m.id == null ? null : (m.prev || st.detail?.activities.find((x) => x.id === m.id));
       const wasDone = prev?.status === "concluida";
       if (row.status === "concluida") {
@@ -1466,21 +2015,72 @@
         row.completed_by = null;
       }
       let savedId = m.id;
-      if (m.id == null) {
+      let seriesMsg = "";
+      if (m.id == null && r.recur) {
+        const dates = recurDates(row.due_date, r.recur.rule, r.recur.end);
+        if (dates.length > RECUR_MAX) throw new Error(`são repetições demais (máximo de ${RECUR_MAX}). Escolha uma data final mais próxima.`);
+        if (dates.length < 2) throw new Error("com essa data final só haveria uma tarefa. Escolha uma data final mais adiante.");
+        const sid = crypto.randomUUID();
+        const span = row.end_date ? Math.round((new Date(row.end_date + "T00:00:00") - new Date(row.due_date + "T00:00:00")) / 86400000) : 0;
+        const rows = dates.map((dt, i) => ({
+          ...row, process_id: m.process_id, series_id: sid, due_date: dt, end_date: row.end_date ? isoAdd(dt, span) : null,
+          ...(i > 0 ? { status: "a_fazer", completed_at: null, completed_by: null } : {}),
+        }));
+        const ids = [];
+        for (let k = 0; k < rows.length; k += 100) {
+          const { data: ins, error } = await db.from("process_activities").insert(rows.slice(k, k + 100)).select("id");
+          if (error) throw error;
+          ids.push(...(ins || []).map((x) => x.id));
+        }
+        savedId = ids[0];
+        seriesMsg = `${dates.length} tarefas criadas (${formatDateBR(dates[0])} a ${formatDateBR(dates[dates.length - 1])}).`;
+      } else if (m.id == null) {
         const { data: ins, error } = await db.from("process_activities").insert({ ...row, process_id: m.process_id }).select("id").single();
         if (error) throw error;
         savedId = ins?.id;
       } else {
+        const sid = prev?.series_id || m.draft?.series_id || null;
+        let scope = "one";
+        if (sid && seriesSharedChanged(row, prev)) {
+          const rowsS = await seriesRows(sid);
+          const open = (x) => x.status === "a_fazer" || x.status === "em_andamento";
+          const nFuture = rowsS.filter((x) => x.id !== m.id && open(x) && x.due_date >= prev.due_date).length;
+          const nAll = rowsS.filter((x) => x.id !== m.id && open(x)).length;
+          if (nAll > 0) {
+            scope = await askSeriesScope({
+              title: "Editar tarefa recorrente",
+              action: "Salvar",
+              counts: { future: nFuture, all: nAll },
+              labels: { one: "Alterar apenas esta tarefa", future: "Alterar esta tarefa e as futuras", all: "Alterar todas as tarefas" },
+              note: "Só tarefas ainda abertas são alteradas. A data e a situação mudam apenas nesta tarefa.",
+            });
+            if (!scope) { if (btn) btn.disabled = false; return; }
+          }
+        }
         const { error } = await db.from("process_activities").update(row).eq("id", m.id);
         if (error) throw error;
+        if (sid && scope !== "one") {
+          const patch = {};
+          for (const k of SERIES_SHARED) patch[k] = row[k] === undefined ? null : row[k];
+          let q = db.from("process_activities").update(patch).eq("series_id", sid).neq("id", m.id).in("status", ["a_fazer", "em_andamento"]);
+          if (scope === "future") q = q.gte("due_date", prev.due_date);
+          const { error: e2 } = await q;
+          if (e2) throw e2;
+          seriesMsg = scope === "all" ? "Alteração aplicada a todas as tarefas abertas da série." : "Alteração aplicada a esta tarefa e às futuras.";
+        }
       }
       notifyDelegation(savedId, row, prev);
+      handoffAfterSave(savedId, row, prev);
       if (row.status === "concluida" && !wasDone) await logCompletion(row, m.process_id);
       st.amodal = null;
       renderActModal();
-      if (m.after) { await m.after(); return; }
-      await refreshDetail();
-      flash("Atividade salva.");
+      if (seriesMsg) { try { flash(seriesMsg); } catch (_) {} }
+      if (m.after) await m.after();
+      else {
+        await refreshDetail();
+        if (!seriesMsg) flash("Atividade salva.");
+      }
+      if (m.parentBack) { try { m.parentBack(); } catch (_) {} }
     } catch (e) {
       if (btn) btn.disabled = false;
       setActError("Não foi possível salvar: " + (e.message || e));
@@ -1489,7 +2089,7 @@
 
   // Avisa por e-mail quem recebeu a atividade (pessoa ou Contencioso). Só chama a função quando o
   // responsável é novo e não é a própria pessoa; falha no envio nunca atrapalha o salvamento.
-  async function notifyDelegation(id, row, prev) {
+  async function notifyDelegation(id, row, prev, reason) {
     try {
       if (!id) return;
       const key = row.responsible_id || (row.responsible_label ? "label:" + String(row.responsible_label).toLowerCase() : null);
@@ -1497,12 +2097,124 @@
       const prevKey = prev ? prev.responsible_id || (prev.responsible_label ? "label:" + String(prev.responsible_label).toLowerCase() : null) : null;
       if (key === prevKey) return;
       if (row.responsible_id && row.responsible_id === currentUser?.id) return;
-      const { data, error } = await sb.functions.invoke("activity-delegation-email", { body: { activity_id: id, schema: DB_SCHEMA || "public" } });
+      const { data, error } = await sb.functions.invoke("activity-delegation-email", { body: { activity_id: id, schema: DB_SCHEMA || "public", ...(reason ? { reason } : {}) } });
       if (error || (data && data.ok === false)) console.warn("Aviso por e-mail não enviado:", error?.message || data?.error);
       else if (data?.sent) flash(data.test ? "Aviso por e-mail enviado (teste: chegou só para você)." : "Aviso por e-mail enviado.");
     } catch (e) {
       console.warn("Aviso por e-mail:", e);
     }
+  }
+
+  // --------------------------------------------------------------------------
+  // Fluxo do cartão no Kanban: Revisão (vai para o revisor) e Para protocolo (vai para a controladoria).
+  // O banco passa o cartão adiante (gatilho kanban_handoff); aqui só se pergunta o revisor, se faltar,
+  // e se manda o aviso por e-mail. Volta para o executor sem e-mail.
+  // --------------------------------------------------------------------------
+
+  function kbColKind(colId) {
+    const c = kb.cols.find((x) => x.id === colId);
+    const n = norm(c?.name || "");
+    return n.startsWith("revis") ? "revisao" : n.startsWith("para protocolo") ? "protocolo" : "";
+  }
+
+  function askReviewer(excludeId) {
+    return new Promise((resolve) => {
+      const ov = document.createElement("div");
+      ov.className = "fixed inset-0 bg-black/40 flex items-start justify-center p-4"; ov.style.zIndex = "70";
+      ov.innerHTML = `<div class="card w-full max-w-sm mt-24" role="dialog" aria-modal="true" aria-label="Quem vai revisar?">
+        <h3 class="font-heading text-base font-semibold text-brand-navy mb-2">Quem vai revisar?</h3>
+        <p class="text-sm text-brand-slate mb-3">O cartão passa para essa pessoa, que recebe um aviso por e-mail.</p>
+        <select id="rv-pick" class="${INPUT}"><option value=""></option>${st.people.filter((p) => p.id !== excludeId).map((p) => `<option value="${esc(p.id)}">${esc(p.full_name || "—")}</option>`).join("")}</select>
+        <p id="rv-err" class="mt-2 text-sm text-rose-700 hidden">Escolha uma pessoa.</p>
+        <div class="mt-4 flex items-center gap-3"><button type="button" id="rv-ok" class="btn-primary">Mover para Revisão</button><button type="button" id="rv-no" class="text-sm text-brand-slate underline">Cancelar</button></div>
+      </div>`;
+      const done = (v) => { ov.remove(); resolve(v); };
+      ov.addEventListener("click", (e) => { if (e.target === ov) done(null); });
+      ov.querySelector("#rv-no").addEventListener("click", () => done(null));
+      ov.querySelector("#rv-ok").addEventListener("click", () => {
+        const v = ov.querySelector("#rv-pick").value;
+        if (!v) return void ov.querySelector("#rv-err").classList.remove("hidden");
+        done(v);
+      });
+      document.body.appendChild(ov);
+      ov.querySelector("#rv-pick").focus();
+    });
+  }
+
+  // Move o cartão de coluna. Devolve a linha atualizada, ou null se a pessoa desistiu de escolher o revisor.
+  async function moveCard(id, colId, cur) {
+    colId = colId || null;
+    const kind = colId ? kbColKind(colId) : "";
+    const patch = { kanban_column_id: colId };
+    if (kind === "revisao") {
+      if (cur.reviewer_id === undefined) {
+        const { data: r } = await db.from("process_activities").select("reviewer_id").eq("id", id).single();
+        cur.reviewer_id = r?.reviewer_id || null;
+      }
+      if (!cur.reviewer_id) {
+        await ensurePeople().catch(() => {});
+        const pick = await askReviewer(cur.responsible_id);
+        if (!pick) return null;
+        patch.reviewer_id = pick;
+      }
+    }
+    const { data, error } = await db.from("process_activities").update(patch).eq("id", id).select(KB_COLS).single();
+    if (error) throw error;
+    if (kind && data.responsible_id && data.responsible_id !== cur.responsible_id) notifyDelegation(id, data, { responsible_id: cur.responsible_id, responsible_label: cur.responsible_label }, kind);
+    return data;
+  }
+
+  // Salvou pelo formulário trocando a coluna: se o banco passou o cartão adiante, avisa a pessoa.
+  async function handoffAfterSave(id, row, prev) {
+    try {
+      if (!id || !prev || !row.kanban_column_id || row.kanban_column_id === (prev.kanban_column_id || null)) return;
+      const kind = kbColKind(row.kanban_column_id);
+      if (!kind) return;
+      const { data } = await db.from("process_activities").select("responsible_id,responsible_label").eq("id", id).single();
+      if (data && data.responsible_id && data.responsible_id !== (row.responsible_id || null)) {
+        notifyDelegation(id, data, { responsible_id: row.responsible_id || null, responsible_label: row.responsible_label || null }, kind);
+      }
+    } catch (e) {
+      console.warn("Aviso de revisão/protocolo:", e);
+    }
+  }
+
+  // Seletor "Coluna do Kanban" nos detalhes de qualquer atividade (Meu dia, Agenda, processo).
+  function actColExtra() {
+    const m = st.amodal;
+    const a = (m && ((m.getAct && m.getAct()) || m.act)) || {};
+    if (!kb.cols.length || a.kanban_column_id === undefined) return "";
+    return `<label class="text-xs text-brand-slate block mt-4">Coluna do Kanban${kbSelectHtml(a.kanban_column_id || null, "kb-move", INPUT + " mt-1", true)}</label>`;
+  }
+
+  async function actColMove(val) {
+    const m = st.amodal;
+    if (!m || m.view !== "detail") return;
+    const a = (m.getAct && m.getAct()) || m.act;
+    val = val || null;
+    if ((a.kanban_column_id || null) === val) return;
+    try {
+      const data = await moveCard(m.id, val, a);
+      if (!data) return void (st.amodal === m && renderActModal());
+      Object.assign(a, data);
+      if (st.amodal === m) renderActModal();
+      if (m.after) m.after();
+    } catch (e) {
+      flash("Não foi possível mover a atividade: " + (e.message || e), "error");
+      if (st.amodal === m) renderActModal();
+    }
+  }
+
+  async function actColLoad(id) {
+    try {
+      await kbEnsureCols();
+      const { data } = await db.from("process_activities").select("kanban_column_id,responsible_id,responsible_label,reviewer_id,executor_id").eq("id", id).single();
+      const m = st.amodal;
+      if (!m || m.view !== "detail" || m.id !== id || !data) return;
+      const a = (m.getAct && m.getAct()) || m.act;
+      Object.assign(a, data);
+      renderActModal();
+    } catch (e) { /* sem o seletor de coluna: segue */ }
   }
 
   async function toggleActivity(id) {
@@ -1525,6 +2237,38 @@
 
   async function deleteActivity() {
     const m = st.amodal;
+    const sid = m.id != null ? (m.prev?.series_id || m.draft?.series_id || null) : null;
+    if (sid) {
+      try {
+        const rowsS = await seriesRows(sid);
+        const me = rowsS.find((x) => x.id === m.id);
+        const base = me?.due_date || m.prev?.due_date;
+        if (rowsS.length > 1) {
+          const scope = await askSeriesScope({
+            title: "Excluir tarefa recorrente",
+            action: "Excluir",
+            danger: true,
+            counts: { future: rowsS.filter((x) => x.due_date >= base).length, all: rowsS.length },
+            labels: { one: "Excluir apenas esta tarefa", future: "Excluir esta tarefa e as futuras", all: "Excluir todas as tarefas" },
+            note: "A exclusão não pode ser desfeita.",
+          });
+          if (!scope) return;
+          const ids = scope === "one" ? [m.id] : rowsS.filter((x) => scope === "all" || x.due_date >= base).map((x) => x.id);
+          for (let k = 0; k < ids.length; k += 100) {
+            const { error } = await db.from("process_activities").delete().in("id", ids.slice(k, k + 100));
+            if (error) throw error;
+          }
+          st.amodal = null;
+          renderActModal();
+          if (m.after) { await m.after(); return; }
+          await refreshDetail();
+          flash(ids.length > 1 ? `${ids.length} tarefas apagadas.` : "Atividade apagada.");
+          return;
+        }
+      } catch (e) {
+        return setActError("Não foi possível apagar: " + (e.message || e));
+      }
+    }
     if (!m.confirmDelete) {
       m.confirmDelete = true;
       const b = document.querySelector('[data-proc="act-delete"]');
@@ -1630,9 +2374,25 @@
   });
   const hubPushProc = () => { if (typeof hubPush === "function") hubPush({ panel: "processos", ...window.procSnapshot() }); };
 
-  window.hubModalOpen = () => !!(st.modal || st.amodal || md.picker || tsm.open);
+  // Para o botão direito "Abrir em nova guia": endereço (#...) do item sob o cursor, ou nada.
+  window.hubRouteFor = (el) => {
+    const q = (s) => el.closest(s);
+    const viaAct = (a) => (a && a.process_id ? "#processos/" + Number(a.process_id) : null);
+    let n;
+    if ((n = q("[data-proc-folder]"))) return "#processos/pasta/" + encodeURIComponent(n.dataset.procFolder);
+    if ((n = q("[data-proc-open]"))) return "#processos/" + Number(n.dataset.procOpen);
+    if ((n = q("[data-tsv-open]"))) return "#processos/" + Number(n.dataset.tsvOpen);
+    if ((n = q("[data-tsv-edit]"))) return viaAct(tsv.rows.find((x) => x.id === Number(n.dataset.tsvEdit)));
+    if ((n = q("[data-md-open]"))) return viaAct(md.acts.find((x) => x.id === Number(n.dataset.mdOpen)));
+    if ((n = q("[data-ag-open]"))) return viaAct(agFind(Number(n.dataset.agOpen)));
+    if ((n = q("[data-kb-card]"))) return viaAct(kbFind(Number(n.dataset.kbCard)));
+    return null;
+  };
+
+  window.hubModalOpen = () => !!(st.modal || st.lmodal || st.amodal || md.picker || tsm.open);
   window.hubCloseModals = () => {
     if (st.modal) { st.modal = null; renderModal(); }
+    if (st.lmodal) { st.lmodal = null; renderLinkModal(); }
     if (st.amodal) { st.amodal = null; renderActModal(); }
     if (md.picker) closePicker();
     if (tsm.open) closeTsModal();
@@ -1643,6 +2403,7 @@
     ensureWired();
     st.token++;
     st.modal = null;
+    if (st.lmodal) { st.lmodal = null; renderLinkModal(); }
     st.back = (s.back || []).map((b) => ({ ...b }));
     st.fromHome = s.fromHome || null;
     st.page = s.page || 0;
@@ -1676,6 +2437,7 @@
     st.view = "detail";
     st.openId = id;
     st.tab = tab || "resumo";
+    st.lrm = null;
     st.hKind = ""; st.hQ = ""; st.hShown = 50;
     st.detail = null;
     render();
@@ -1719,6 +2481,7 @@
         const b = e.target.closest(".back-link");
         if (!b || !panel.contains(b)) return;
         if (st.modal) { st.modal = null; renderModal(); }
+        if (st.lmodal) { st.lmodal = null; renderLinkModal(); }
         if (st.amodal) { st.amodal = null; renderActModal(); }
         if (st.view !== "list" || st.back.length) {
           e.preventDefault();
@@ -1738,12 +2501,20 @@
         st.hShown = 50;
         renderHistList();
       }
+      if (e.target.id === "plk-q" && st.lmodal) {
+        st.lmodal.q = e.target.value;
+        st.lmodal.error = null;
+        const res = $("plk-results");
+        if (res) res.innerHTML = linkResultsHtml();
+        setLinkError("");
+      }
     });
     root.addEventListener("change", (e) => {
       if (e.target.id === "proc-fstatus") { st.fStatus = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-fkind") { st.fKind = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-ffolder") { st.fFolder = e.target.value; st.page = 0; render(); }
       if (e.target.id === "proc-fresp") { st.fResp = e.target.value; st.page = 0; render(); }
+      if (e.target.id === "plk-rel" && st.lmodal) { st.lmodal.rel = e.target.value; setLinkError(""); }
     });
     root.addEventListener("click", (e) => {
       const t = e.target;
@@ -1770,8 +2541,44 @@
       }
       const aa = t.closest("[data-act-add]");
       if (aa) { aa.closest("details")?.removeAttribute("open"); return openActForm(null, aa.dataset.actAdd); }
+      const tse = t.closest("[data-ts-edit]");
+      if (tse && !t.closest("[data-ts-del]")) {
+        const row = st.detail?.timesheets.find((x) => x.id === Number(tse.dataset.tsEdit));
+        if (row) return void openTsModal({ edit: row });
+      }
       const tsd = t.closest("[data-ts-del]");
       if (tsd) return void deleteTimesheet(Number(tsd.dataset.tsDel));
+      const lrm = t.closest("[data-link-rm]");
+      if (lrm) return void removeLink(Number(lrm.dataset.linkRm));
+      const lpk = t.closest("[data-link-pick]");
+      if (lpk && st.lmodal) {
+        st.lmodal.picked = Number(lpk.dataset.linkPick);
+        st.lmodal.error = null;
+        return renderLinkModal();
+      }
+      const cnjBtn = t.closest("[data-copy-cnj]");
+      if (cnjBtn) {
+        const num = cnjBtn.dataset.copyCnj;
+        const ok = () => flash(`Número copiado: ${num}`);
+        const erro = () => flash("Não consegui copiar. Selecione o número e use Ctrl+C.", "error");
+        let copiado = false;
+        try {
+          // Cópia síncrona dentro do clique: não depende de permissão do navegador.
+          const ta = document.createElement("textarea");
+          ta.value = num;
+          ta.setAttribute("readonly", "");
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          copiado = document.execCommand("copy");
+          ta.remove();
+        } catch (e) { copiado = false; }
+        if (copiado) ok();
+        else if (navigator.clipboard?.writeText) navigator.clipboard.writeText(num).then(ok, erro);
+        else erro();
+        return;
+      }
       const fol = t.closest("[data-proc-folder]");
       if (fol) return void openFolder(fol.dataset.procFolder);
       const row = t.closest("[data-proc-open]");
@@ -1794,6 +2601,11 @@
         case "cancel": st.modal = null; return renderModal();
         case "modal-backdrop": if (t === act) { st.modal = null; renderModal(); } return;
         case "save": return void saveForm();
+        case "link-open": return openLinkModal();
+        case "link-new": return openForm(null, null, true);
+        case "link-cancel": st.lmodal = null; return renderLinkModal();
+        case "lmodal-backdrop": if (t === act) { st.lmodal = null; renderLinkModal(); } return;
+        case "link-save": return void saveLink();
         case "delete": return void deleteProcess();
         case "add-party": syncParties(); st.modal.parties.push({ name: "", role: "", is_client: false }); return renderModal();
         case "gen-title": {
@@ -1835,12 +2647,14 @@
     if (resp && !resp.disabled) d.responsible_id = resp.value || null;
     const val = g("pf-value");
     d.cause_value = val ? val : null;
+    const lk = $("pf-linkkind");
+    if (lk && st.modal.link) st.modal.link.kind = lk.value;
   }
 
   function ensureWired() {
     const root = $("proc-root");
     if (!root || st.wired) return;
-    root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div>`;
+    root.innerHTML = `<div id="proc-flash" class="hidden"></div><div id="proc-body"></div><div id="proc-modal"></div><div id="proc-lmodal"></div>`;
     wire(root);
     st.wired = true;
   }
@@ -1913,16 +2727,17 @@
     try {
       await ensurePeople().catch(() => {});
       const since = new Date(Date.now() - 14 * 86400000).toISOString();
-      const { data, error } = await db.from("activity_comments").select("id,activity_id,author_id,body,created_at").contains("mentions", [uid]).neq("author_id", uid).gte("created_at", since).order("created_at", { ascending: false }).limit(8);
+      const { data, error } = await db.from("activity_comments").select("id,activity_id,author_id,body,created_at").contains("mentions", [uid]).neq("author_id", uid).gte("created_at", since).order("created_at", { ascending: false }).limit(40);
       if (error) throw error;
       const rows = data || [];
       if (!rows.length) return;
       const ids = [...new Set(rows.map((c) => c.activity_id))];
       const acts = await db.from("process_activities").select("*").in("id", ids);
       if (acts.error) throw acts.error;
-      (acts.data || []).forEach((a) => md.citeActs.set(a.id, a));
-      md.citeProcs = await procTitles((acts.data || []).map((a) => a.process_id));
-      md.cites = rows.filter((c) => md.citeActs.has(c.activity_id));
+      // Só vale citação de atividade ainda aberta: ao concluir ou cancelar, ela sai da lista (se reabrir, volta).
+      (acts.data || []).filter((a) => a.status === "a_fazer" || a.status === "em_andamento").forEach((a) => md.citeActs.set(a.id, a));
+      md.citeProcs = await procTitles([...md.citeActs.values()].map((a) => a.process_id));
+      md.cites = rows.filter((c) => md.citeActs.has(c.activity_id)).slice(0, 8);
     } catch (e) {
       console.warn("Citações:", e);
       md.cites = [];
@@ -2004,15 +2819,15 @@
     const [acts, ts] = await Promise.all([
       fetchAll(() =>
         db.from("process_activities")
-          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,participants,context_label,completed_at")
+          .select("id,process_id,kind,title,due_date,due_time,status,responsible_id,following_id,participants,context_label,completed_at")
           .or(OPEN_OR_DONE_TODAY())
-          .eq("responsible_id", uid)
+          .or(`responsible_id.eq.${uid},following_id.eq.${uid}`)
           .order("due_date").order("id")
       ),
       db.from("process_timesheets").select("minutes,work_date").eq("user_id", uid).gte("work_date", mondayISO(0)).lte("work_date", mondayISO(6)),
     ]);
     if (ts.error) throw ts.error;
-    md.acts = acts.sort(actCmp);
+    md.acts = acts.sort(actCmpDoneLast);
     md.procs = await procTitles(acts.map((a) => a.process_id));
     await loadCitations(uid);
     await loadHubInfo();
@@ -2044,10 +2859,12 @@
     const p = md.procs.get(a.process_id);
     const sub = p ? `${p.title || "Sem título"}${p.cnj_number ? " · " + p.cnj_number : ""}` : a.context_label || (a.process_id ? "" : "Sem processo");
     const done = a.status === "concluida";
+    const withWho = a.following_id === currentUser?.id && a.responsible_id && a.responsible_id !== currentUser?.id
+      ? ` <span class="${TS_CHIP} border-violet-200 bg-violet-50 text-violet-800 font-normal">Com ${esc(String(personName(a.responsible_id) || "—").split(" ")[0])}</span>` : "";
     return `<li class="md-row ${done ? "is-done" : ""}">
       <button type="button" data-md-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${done ? "Concluída hoje. Clique para reabrir" : "Marcar como concluída"}"></button>
       <div class="min-w-0 cursor-pointer" data-md-open="${a.id}">
-        <p class="text-sm font-medium text-brand-navy ${done ? "line-through" : ""}">${actBadge(a.kind)} ${esc(a.title)}</p>
+        <p class="text-sm font-medium text-brand-navy ${done ? "line-through" : ""}">${actBadge(a.kind)} ${esc(a.title)}${withWho}</p>
         <p class="text-xs text-brand-slate truncate">${esc(sub)}</p>
       </div>
       <div class="text-right text-xs whitespace-nowrap" data-md-open="${a.id}">
@@ -2280,7 +3097,7 @@
   // --------------------------------------------------------------------------
   // Adicionar timesheet (modelo do Astrea): várias linhas de horas, com processo/caso, cliente e responsável
   // --------------------------------------------------------------------------
-  const tsm = { open: false, lines: [], proc: null, client: "", respId: null, err: "", saving: false, pq: "", pOpen: false };
+  const tsm = { open: false, lines: [], proc: null, client: "", respId: null, err: "", saving: false, pq: "", pOpen: false, editId: null, editRow: null, locked: false, fromTimer: false };
   const tsmLine = (prev) => ({
     date: prev?.date || todayISO(),
     dur: "",
@@ -2308,11 +3125,32 @@
     } catch (e) {
       return alert("Não foi possível abrir o lançamento de horas: " + (e.message || e));
     }
+    if (opts.edit) {
+      // Abre um lançamento já feito: dá para ver e editar (se ainda não foi faturado).
+      const x = opts.edit;
+      let ep = null;
+      if (x.process_id != null) {
+        ep = st.list.find((r) => r.id === x.process_id) || (st.detail?.process?.id === x.process_id ? st.detail.process : null) || tsv.procs.get(x.process_id) || null;
+        if (!ep) {
+          const { data } = await db.from("processes").select("id,title,cnj_number,client_name,kind").eq("id", x.process_id).maybeSingle();
+          ep = data || null;
+        }
+      }
+      Object.assign(tsm, {
+        open: true, editId: x.id, editRow: x, locked: x.status === "faturado_recebido",
+        lines: [{ date: String(x.work_date).slice(0, 10), dur: `${Math.floor(x.minutes / 60)}:${String(x.minutes % 60).padStart(2, "0")}`, typeId: x.type_id || "", kind: x.kind || "", desc: x.description || "" }],
+        proc: ep, client: ep?.client_name || x.context_label || "", respId: x.user_id || currentUser?.id || null, err: "", saving: false, pq: "", pOpen: false,
+      });
+      renderTsModal();
+      return;
+    }
     let p = opts.processId != null ? st.list.find((r) => r.id === opts.processId) : null;
     if (!p && opts.processId != null && st.detail?.process?.id === opts.processId) p = st.detail.process;
-    Object.assign(tsm, { open: true, lines: [tsmLine()], proc: p || null, client: p?.client_name || "", respId: currentUser?.id || null, err: "", saving: false, pq: "", pOpen: false });
+    const first = tsmLine();
+    if (opts.timer) { first.date = opts.timer.date || first.date; first.dur = opts.timer.dur || ""; }
+    Object.assign(tsm, { open: true, editId: null, editRow: null, locked: false, fromTimer: !!opts.timer, lines: [first], proc: p || null, client: p?.client_name || "", respId: currentUser?.id || null, err: opts.timer?.note || "", saving: false, pq: "", pOpen: false });
     renderTsModal();
-    tsmHost().querySelector('[data-f="dur"]')?.focus();
+    tsmHost().querySelector(opts.timer ? '[data-f="desc"]' : '[data-f="dur"]')?.focus();
   }
 
   function closeTsModal() {
@@ -2355,24 +3193,26 @@
         <label class="text-xs text-brand-slate">Data*<input type="date" data-tsl="${i}" data-f="date" value="${esc(l.date)}" class="${INPUT} mt-1" /></label>
         <label class="text-xs text-brand-slate">Duração*<input type="text" data-tsl="${i}" data-f="dur" value="${esc(l.dur)}" placeholder="1:30" maxlength="8" class="${INPUT} mt-1" /></label>
         <label class="text-xs text-brand-slate">Tipo*<select data-tsl="${i}" data-f="typeId" class="${INPUT} mt-1"><option value="">Selecionar o tipo</option>${types.map((t) => `<option value="${esc(t.id)}" ${t.id === l.typeId ? "selected" : ""}>${esc(t.name)}</option>`).join("")}</select></label>
-        <label class="text-xs text-brand-slate">Serviço<input type="text" list="dl-tsm-kinds" data-tsl="${i}" data-f="kind" value="${esc(l.kind)}" maxlength="80" class="${INPUT} mt-1" /></label>
+        <label class="text-xs text-brand-slate">Serviço<select data-tsl="${i}" data-f="kind" class="${INPUT} mt-1"><option value="">Selecionar o serviço</option>${(l.kind && !TS_SUGGESTIONS.includes(l.kind) ? [...TS_SUGGESTIONS, l.kind] : TS_SUGGESTIONS).map((k) => `<option value="${esc(k)}" ${k === l.kind ? "selected" : ""}>${esc(k)}</option>`).join("")}</select></label>
         <label class="text-xs text-brand-slate">Descrição*<input type="text" data-tsl="${i}" data-f="desc" value="${esc(l.desc)}" maxlength="1000" placeholder="Descreva o serviço" class="${INPUT} mt-1" /></label>
         ${tsm.lines.length > 1 ? `<button type="button" data-tsm-del="${i}" class="text-xs underline text-brand-slate pb-2">Remover</button>` : "<span></span>"}
       </div>`;
     host.innerHTML = `
       <div class="fixed inset-0 z-50 bg-black/40 overflow-y-auto p-4">
-        <div class="card w-full max-w-5xl mx-auto mt-8 mb-8" role="dialog" aria-modal="true" aria-label="Adicionar timesheet">
+        <div class="card w-full max-w-5xl mx-auto mt-8 mb-8" role="dialog" aria-modal="true" aria-label="${tsm.editId ? (tsm.locked ? "Timesheet lançado" : "Editar timesheet") : "Adicionar timesheet"}">
           <datalist id="dl-tsm-kinds">${TS_SUGGESTIONS.map((k) => `<option value="${esc(k)}"></option>`).join("")}</datalist>
           <datalist id="dl-tsm-clients">${tsmClients().map((c) => `<option value="${esc(c)}"></option>`).join("")}</datalist>
-          <h3 class="font-heading text-xl font-semibold text-brand-navy">Adicionar timesheet</h3>
-          <p id="tsm-total" class="text-sm text-brand-slate mt-2 pb-2 border-b border-slate-200">${tsm.lines.length} timesheet(s) / ${hhmm(tsmTotal())}</p>
-          <div>${tsm.lines.map(lineHtml).join("")}</div>
-          <div class="flex items-center gap-2 py-3 border-t border-slate-200">
+          <h3 class="font-heading text-xl font-semibold text-brand-navy">${tsm.editId ? (tsm.locked ? "Timesheet lançado" : "Editar timesheet") : "Adicionar timesheet"}</h3>
+          ${tsm.editId
+            ? `<p class="text-sm text-brand-slate mt-2 pb-2 border-b border-slate-200">Situação: ${tsStatusChip(tsm.editRow?.status)}</p>${tsm.locked ? `<p class="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">Este lançamento já foi faturado e recebido, por isso não pode ser editado aqui. Para alterar, desfaça o faturamento do mês (Timesheet, Fechamento do mês).</p>` : tsm.editRow?.status === "faturado" ? `<p class="text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 mt-3">Este lançamento já está em uma fatura. Você pode editar, mas o valor da fatura já gerada não muda sozinho: para refletir a alteração, desfaça o faturamento do mês e fature de novo (Timesheet, Fechamento do mês).</p>` : ""}`
+            : `<p id="tsm-total" class="text-sm text-brand-slate mt-2 pb-2 border-b border-slate-200">${tsm.lines.length} timesheet(s) / ${hhmm(tsmTotal())}</p>`}
+          <div ${tsm.locked ? "inert" : ""} class="${tsm.locked ? "opacity-70" : ""}">${tsm.lines.map(lineHtml).join("")}</div>
+          <div class="${tsm.editId ? "hidden" : "flex"} items-center gap-2 py-3 border-t border-slate-200">
             <button type="button" data-tsm-add="1" class="px-4 py-2 text-sm font-medium rounded-lg border border-sky-500 text-sky-700 hover:bg-sky-50">ADICIONAR</button>
             <input id="tsm-n" type="number" min="1" max="20" value="1" class="${INPUT} !w-16 text-center" aria-label="Quantidade de linhas" />
             <span class="text-sm text-brand-slate">linha(s)</span>
           </div>
-          <div class="grid gap-3 sm:grid-cols-3 pt-3 border-t border-slate-200">
+          <div ${tsm.locked ? "inert" : ""} class="grid gap-3 sm:grid-cols-3 pt-3 border-t border-slate-200 ${tsm.locked ? "opacity-70" : ""}">
             <div class="text-xs text-brand-slate">Processo, caso ou atendimento*<div id="tsm-proc" class="relative mt-1">${tsmProcHtml()}</div></div>
             <label class="text-xs text-brand-slate">Cliente*<input id="tsm-client" type="text" list="dl-tsm-clients" value="${esc(tsm.client)}" placeholder="Digite o nome do cliente" autocomplete="off" class="${INPUT} mt-1" /></label>
             <label class="text-xs text-brand-slate">Responsável*<select id="tsm-resp" class="${INPUT} mt-1">${st.people.map((p) => `<option value="${esc(p.id)}" ${p.id === tsm.respId ? "selected" : ""}>${esc(p.full_name || "—")}</option>`).join("")}</select></label>
@@ -2380,8 +3220,9 @@
           <p class="text-xs text-brand-slate mt-2">Duração em horas e minutos: 1:30, 1h30, 2h ou 45min. Sem processo, informe só o cliente e o lançamento fica avulso.</p>
           <p id="tsm-error" class="mt-2 text-sm text-rose-700 ${tsm.err ? "" : "hidden"}">${esc(tsm.err)}</p>
           <div class="mt-4 flex justify-end items-center gap-4">
-            <button type="button" data-tsm-cancel="1" class="text-sm font-medium text-sky-700 uppercase tracking-wide">Cancelar</button>
-            <button type="button" data-tsm-save="1" class="btn-primary" ${tsm.saving ? "disabled" : ""}>${tsm.saving ? "Salvando…" : "SALVAR"}</button>
+            ${tsm.editRow?.process_id ? `<button type="button" data-tsm-open-proc="1" class="text-sm underline text-brand-slate mr-auto">Abrir o processo ou caso</button>` : ""}
+            <button type="button" data-tsm-cancel="1" class="text-sm font-medium text-sky-700 uppercase tracking-wide">${tsm.locked ? "Fechar" : "Cancelar"}</button>
+            ${tsm.locked ? "" : `<button type="button" data-tsm-save="1" class="btn-primary" ${tsm.saving ? "disabled" : ""}>${tsm.saving ? "Salvando…" : tsm.editId ? "SALVAR ALTERAÇÕES" : "SALVAR"}</button>`}
           </div>
         </div>
       </div>`;
@@ -2413,6 +3254,7 @@
     host.addEventListener("input", (e) => {
       const t = e.target;
       if (t.dataset.tsl != null) {
+        if (t.dataset.f === "dur" && !/[a-z]/i.test(t.value)) t.value = maskDur(t.value);
         const l = tsm.lines[Number(t.dataset.tsl)];
         if (l) l[t.dataset.f] = t.value;
         if (t.dataset.f === "dur") { const el = $("tsm-total"); if (el) el.textContent = `${tsm.lines.length} timesheet(s) / ${hhmm(tsmTotal())}`; }
@@ -2452,6 +3294,12 @@
       }
       const del = t.closest("[data-tsm-del]");
       if (del) { tsmSync(); tsm.lines.splice(Number(del.dataset.tsmDel), 1); return void renderTsModal(); }
+      if (t.closest("[data-tsm-open-proc]")) {
+        const pid = tsm.editRow?.process_id;
+        closeTsModal();
+        if (pid && !(st.view === "detail" && st.openId === pid && $("proc-body")?.offsetParent)) openFromHome(pid, null, null, "timesheet");
+        return;
+      }
       if (t.closest("[data-tsm-cancel]")) return void closeTsModal();
       if (t.closest("[data-tsm-save]")) return void saveTsModal();
       if (tsm.pOpen && !t.closest("#tsm-proc")) { tsm.pOpen = false; tsmPaintProc(); }
@@ -2478,12 +3326,35 @@
     tsmErr("");
     tsm.saving = true;
     renderTsModal();
+    if (tsm.editId) {
+      try {
+        if (tsm.locked) throw new Error("lançamento já faturado e recebido");
+        const wasBilled = tsm.editRow?.status === "faturado";
+        const upd = { ...rows[0], process_id: tsm.proc ? tsm.proc.id : null, context_label: tsm.proc ? null : client, user_id: tsm.respId };
+        const { data, error } = await db.from("process_timesheets").update(upd).eq("id", tsm.editId).in("status", ["lancado", "faturado"]).select("id");
+        if (error) throw error;
+        if (!data || !data.length) throw new Error("este lançamento mudou de situação (já foi faturado e recebido) ou não existe mais");
+        tsm.open = false; tsm.saving = false; tsm.editId = null; tsm.editRow = null;
+        renderTsModal();
+        try { flash(wasBilled ? "Lançamento atualizado. Ele já estava em uma fatura: para a fatura refletir a mudança, desfaça o faturamento do mês e fature de novo." : "Lançamento atualizado."); } catch (_) {}
+        if (st.view === "detail" && st.openId && $("proc-body")?.offsetParent) await refreshDetail().catch(() => {});
+        if (tsv.loaded && $("ts-root")?.offsetParent) await refreshTimesheet();
+        if (md.loaded) loadMeuDia().then(() => mdPaint()).catch(() => {});
+      } catch (e) {
+        tsm.saving = false;
+        renderTsModal();
+        tsmErr("Não foi possível salvar: " + (e.message || e));
+      }
+      return;
+    }
     try {
       const payload = rows.map((r) => ({ ...r, process_id: tsm.proc ? tsm.proc.id : null, context_label: tsm.proc ? null : client, user_id: tsm.respId }));
       const { error } = await db.from("process_timesheets").insert(payload);
       if (error) throw error;
       const n = payload.length;
-      tsm.open = false; tsm.saving = false;
+      const wasTimer = tsm.fromTimer;
+      tsm.open = false; tsm.saving = false; tsm.fromTimer = false;
+      if (wasTimer) tmrClear();
       renderTsModal();
       try { flash(n === 1 ? "Horas lançadas." : `${n} lançamentos de horas salvos.`); } catch (_) {}
       if (st.view === "detail" && st.openId && $("proc-body")?.offsetParent) await refreshDetail().catch(() => {});
@@ -2536,7 +3407,7 @@
       fetchAll(() => db.from("process_timesheets").select("id,process_id,work_date,minutes,type_id,status,amount,context_label,user_id").gte("work_date", from).lte("work_date", to).order("work_date")),
       db.from("folders").select("id,name").order("name").then(({ data }) => data || []),
     ]);
-    const hr = await db.from("timesheet_hourly_clients").select("client_key,client_label").order("client_label");
+    const hr = await db.from("timesheet_hourly_clients").select("client_key,client_label,finance_name").order("client_label");
     const f = tsv.fech;
     f.hourly = hr.data || [];
     f.rows = rows;
@@ -2593,8 +3464,10 @@
     };
     const actionCell = (g, i) => {
       if (f.confirm && f.confirm.i === i) {
-        const what = f.confirm.kind === "fat" ? `Marcar ${g.ids.lancado.length} lançamento(s) (${money(g.amt.lancado)}) como faturados?` : `Voltar ${g.ids.faturado.length} lançamento(s) faturados para “lançado”?`;
-        return `<span class="block text-xs text-brand-slate mb-1">${esc(what)}</span><button type="button" data-tsv-ok="${i}" class="btn-primary text-xs px-3 py-1" ${f.busy ? "disabled" : ""}>Confirmar</button> <button type="button" data-tsv-cancel="1" class="text-xs underline text-brand-slate ml-1">Cancelar</button>`;
+        const what = f.confirm.kind === "fat"
+          ? `Marcar ${g.ids.lancado.length} lançamento(s) (${money(g.amt.lancado)}) como faturados e lançar a receita no Financeiro? ${finRevPlanText(g, f.confirm.fin)}`
+          : `Voltar ${g.ids.faturado.length} lançamento(s) faturados para “lançado” e tirar a receita do Financeiro (se ainda não houve recebimento)?`;
+        return `<span class="block text-xs text-brand-slate mb-1">${esc(what)}</span><button type="button" data-tsv-ok="${i}" class="btn-primary text-xs px-3 py-1" ${f.busy || (f.confirm.kind === "fat" && !f.confirm.fin) ? "disabled" : ""}>Confirmar</button> <button type="button" data-tsv-cancel="1" class="text-xs underline text-brand-slate ml-1">Cancelar</button>`;
       }
       const btns = [];
       if (g.ids.lancado.length) btns.push(`<button type="button" data-tsv-fat="${i}" class="btn-primary text-xs px-3 py-1">Faturar mês</button>`);
@@ -2635,7 +3508,7 @@
       </div>
       <div class="card overflow-x-auto mb-4">
         <h3 class="font-heading text-base font-semibold text-brand-navy mb-1">Fechamento do mês por cliente</h3>
-        <p class="text-xs text-brand-slate mb-3">Só entram horas de tipos cobráveis. “Faturar mês” marca as horas do cliente como faturadas. No Nemo oficial, este mesmo botão cria a receita faturada no Financeiro; durante o teste nada é gravado lá.</p>
+        <p class="text-xs text-brand-slate mb-3">Só entram horas de tipos cobráveis. “Faturar mês” marca as horas do cliente como faturadas e lança a receita no Financeiro, no mês seguinte, na linha do cliente (o nome no Financeiro fica cadastrado no banco; sem cadastro, “Cliente - horas”). Se o cliente já tiver essa linha zerada no mês, ela é preenchida. “Desfazer” tira a receita de volta, desde que ainda não tenha recebimento.</p>
         <table class="w-full min-w-[760px] text-sm text-left"><thead><tr class="text-xs uppercase text-brand-mist"><th class="pb-2 pr-3">Cliente</th><th class="pb-2 pr-3">Contrato</th><th class="pb-2 pr-3 text-right">Horas</th><th class="pb-2 pr-3 text-right">Valor</th><th class="pb-2 pr-3">Situação</th><th class="pb-2"></th></tr></thead><tbody>${rows}</tbody></table>
       </div>
       <div class="card mb-4">
@@ -2656,6 +3529,74 @@
     ? `<span class="inline-flex gap-1 sm:ml-2">${[["lanc", "Lançamentos"], ["fech", "Fechamento do mês"]].map(([k, l]) => `<button type="button" data-tsv-view="${k}" class="px-3 py-1.5 text-sm rounded-full border ${tsv.view === k ? "border-brand-navy bg-brand-navy text-white" : "border-slate-200 bg-white hover:bg-slate-100"}">${l}</button>`).join("")}</span>`
     : "";
 
+  // ---- Receita no Financeiro (tabela fin_revenues) ----
+  // Entra no mês seguinte ao das horas, com o nome "Cliente - horas". Linha existente do cliente com faturado zerado é preenchida.
+  const finRevMonthDate = () => new Date(tsv.y, tsv.m + 1, 1);
+  const finRevMonthIso = () => toISODate(finRevMonthDate());
+  const finRevMonthLabel = () => { const d = finRevMonthDate(); return `${MONTH_NAMES[d.getMonth()].toLowerCase()}/${d.getFullYear()}`; };
+  // Nome da linha no Financeiro: o que foi cadastrado para o cliente (coluna finance_name); sem cadastro, "Cliente - horas".
+  const finRevName = (g) => String(tsv.fech.hourly.find((h) => h.client_key === g.key)?.finance_name || "").trim() || `${String(g.label).trim()} - horas`;
+  const finRevMarker = () => `Horas de ${MONTH_NAMES[tsv.m].toLowerCase()}/${tsv.y} (Nemo)`;
+  const finNorm = (s) => String(s || "").trim().toLowerCase();
+
+  async function finRevRows(g) {
+    const { data, error } = await sb.from("fin_revenues").select("id,client,billed,received,invoice_ok,is_fixed,note").eq("month", finRevMonthIso()).order("id");
+    if (error) throw error;
+    const names = [finNorm(finRevName(g)), finNorm(g.label)];
+    return (data || []).filter((r) => names.includes(finNorm(r.client)));
+  }
+
+  async function finRevPlan(g) {
+    const rows = await finRevRows(g);
+    const fill = rows.find((r) => Number(r.billed) === 0 && Number(r.received) === 0);
+    return fill ? { mode: "fill", client: fill.client } : { mode: "new", client: finRevName(g) };
+  }
+
+  function finRevPlanText(g, plan) {
+    if (!plan) return "Verificando o Financeiro…";
+    if (plan.error) return `Não consegui ler o Financeiro (${plan.error}).`;
+    const val = money(Math.round(g.amt.lancado * 100) / 100);
+    return plan.mode === "fill"
+      ? `Vai preencher a linha “${plan.client}” de ${finRevMonthLabel()} com ${val}.`
+      : `Vai criar a linha “${plan.client}” de ${finRevMonthLabel()} com ${val}.`;
+  }
+
+  // Lança a receita; devolve um texto curto dizendo o que foi feito.
+  async function finRevPost(g, amount) {
+    if (!(amount > 0)) return "Sem valor a lançar no Financeiro.";
+    const plan = await finRevPlan(g);
+    const marker = finRevMarker();
+    if (plan.mode === "fill") {
+      const rows = await finRevRows(g);
+      const row = rows.find((r) => Number(r.billed) === 0 && Number(r.received) === 0);
+      const note = row.note ? `${row.note} · ${marker}` : marker;
+      const { error } = await sb.from("fin_revenues").update({ billed: amount, note }).eq("id", row.id);
+      if (error) throw error;
+    } else {
+      const { error } = await sb.from("fin_revenues").insert({ month: finRevMonthIso(), client: plan.client, billed: amount, received: 0, invoice_ok: false, counted: true, is_fixed: false, note: marker });
+      if (error) throw error;
+    }
+    return `Receita de ${money(amount)} lançada no Financeiro (${finRevMonthLabel()}).`;
+  }
+
+  // Desfaz a receita lançada por este botão (só se ainda não houve recebimento nem nota emitida).
+  async function finRevUndo(g) {
+    const marker = finRevMarker();
+    const rows = (await finRevRows(g)).filter((r) => String(r.note || "").includes(marker));
+    if (!rows.length) return "Não achei a receita no Financeiro; confira lá.";
+    const row = rows[0];
+    if (Number(row.received) > 0 || row.invoice_ok) return "A receita no Financeiro já tem recebimento ou nota emitida, então não mexi nela. Ajuste lá se precisar.";
+    if (row.is_fixed) {
+      const rest = String(row.note).replace(` · ${marker}`, "").replace(marker, "").trim();
+      const { error } = await sb.from("fin_revenues").update({ billed: 0, note: rest || null }).eq("id", row.id);
+      if (error) throw error;
+    } else {
+      const { error } = await sb.from("fin_revenues").delete().eq("id", row.id);
+      if (error) throw error;
+    }
+    return "Receita tirada do Financeiro.";
+  }
+
   async function tsFechAct(i, kind) {
     const f = tsv.fech;
     const g = f.groups[i];
@@ -2664,6 +3605,7 @@
     try {
       const monthIso = toISODate(new Date(tsv.y, tsv.m, 1));
       const ids = kind === "fat" ? g.ids.lancado : g.ids.faturado;
+      const amountBilled = Math.round((kind === "fat" ? g.amt.lancado : g.amt.faturado) * 100) / 100;
       for (let k = 0; k < ids.length; k += 100) {
         const { error } = await db.from("process_timesheets").update({ status: kind === "fat" ? "faturado" : "lancado" }).in("id", ids.slice(k, k + 100));
         if (error) throw error;
@@ -2675,10 +3617,19 @@
         const { error } = await db.from("timesheet_closings").update({ reopened_at: new Date().toISOString() }).eq("month", monthIso).eq("client_key", g.key).is("reopened_at", null);
         if (error) throw error;
       }
+      // Financeiro: se falhar, as horas já estão marcadas; avisamos para lançar/ajustar à mão.
+      let finMsg = "";
+      let finFailed = false;
+      try {
+        finMsg = kind === "fat" ? await finRevPost(g, amountBilled) : await finRevUndo(g);
+      } catch (fe) {
+        finFailed = true;
+        finMsg = `Atenção: as horas foram ${kind === "fat" ? "marcadas como faturadas" : "reabertas"}, mas o Financeiro não foi atualizado (${fe.message || fe}). Faça isso à mão lá.`;
+      }
       f.confirm = null;
       f.busy = false;
       await refreshTimesheet();
-      flash(kind === "fat" ? `Mês faturado para ${g.label}.` : `Faturamento de ${g.label} desfeito.`);
+      flash((kind === "fat" ? `Mês faturado para ${g.label}. ` : `Faturamento de ${g.label} desfeito. `) + finMsg, finFailed ? "error" : undefined);
     } catch (e) {
       f.busy = false;
       f.confirm = null;
@@ -2782,7 +3733,7 @@
           const p = tsv.procs.get(r.process_id);
           const client = r.process_id ? p?.client_name || "—" : r.context_label || "—";
           const proc = r.process_id ? p?.title || "—" : "Sem processo (avulso)";
-          return `<tr class="border-t border-slate-100 align-top ${r.process_id ? "cursor-pointer hover:bg-slate-50" : ""}" ${r.process_id ? `data-tsv-open="${r.process_id}"` : ""}>
+          return `<tr class="border-t border-slate-100 align-top cursor-pointer hover:bg-slate-50" data-tsv-edit="${r.id}" title="Abrir este lançamento">
             <td class="py-2 pr-3 whitespace-nowrap text-brand-slate">${esc(formatDateBR(r.work_date))}</td>
             <td class="py-2 pr-3 text-brand-navy">${esc(clip(client, 40))}</td>
             <td class="py-2 pr-3"><span class="font-medium text-brand-navy">${esc(clip(proc, 70))}</span></td>
@@ -2834,7 +3785,15 @@
         const vw = t.closest("[data-tsv-view]");
         if (vw) { tsv.view = vw.dataset.tsvView; tsv.fech.confirm = null; return void refreshTimesheet(); }
         const fat = t.closest("[data-tsv-fat]");
-        if (fat) { tsv.fech.confirm = { i: Number(fat.dataset.tsvFat), kind: "fat" }; return void (root.innerHTML = timesheetPageHtml()); }
+        if (fat) {
+          const ci = Number(fat.dataset.tsvFat);
+          const cf = { i: ci, kind: "fat", fin: null };
+          tsv.fech.confirm = cf;
+          root.innerHTML = timesheetPageHtml();
+          // Confere no Financeiro se já existe a linha do cliente naquele mês, para mostrar o que vai acontecer.
+          finRevPlan(tsv.fech.groups[ci]).then((plan) => { cf.fin = plan; }).catch((err) => { cf.fin = { error: err.message || String(err) }; }).finally(() => { if (tsv.fech.confirm === cf) root.innerHTML = timesheetPageHtml(); });
+          return;
+        }
         const unf = t.closest("[data-tsv-unfat]");
         if (unf) { tsv.fech.confirm = { i: Number(unf.dataset.tsvUnfat), kind: "unfat" }; return void (root.innerHTML = timesheetPageHtml()); }
         const had = t.closest("[data-tsv-hadd]");
@@ -2845,6 +3804,12 @@
         if (okb) return void tsFechAct(Number(okb.dataset.tsvOk), tsv.fech.confirm?.kind === "unfat" ? "unfat" : "fat");
         if (t.closest("[data-tsv-cancel]")) { tsv.fech.confirm = null; return void (root.innerHTML = timesheetPageHtml()); }
         if (t.closest("[data-tsv-add]")) return void openTsModal();
+        const ed = t.closest("[data-tsv-edit]");
+        if (ed) {
+          const row = tsv.rows.find((r) => r.id === Number(ed.dataset.tsvEdit));
+          if (row) openTsModal({ edit: row });
+          return;
+        }
         const op = t.closest("[data-tsv-open]");
         if (op) openFromHome(Number(op.dataset.tsvOpen), "ts", null, "timesheet");
       });
@@ -2875,7 +3840,7 @@
   // Agenda: visões em lista, por dia, por semana e por mês, com os filtros do Astrea
   // --------------------------------------------------------------------------
 
-  const AG_COLS = "id,process_id,kind,title,due_date,due_time,end_date,end_time,status,priority,alert_days,location,notes,responsible_id,participants,created_by,tags,responsible_label,context_label,completed_at,completed_by,kanban_column_id";
+  const AG_COLS = "id,process_id,kind,title,due_date,due_time,end_date,end_time,status,priority,alert_days,location,notes,responsible_id,participants,created_by,tags,responsible_label,context_label,completed_at,completed_by,kanban_column_id,reviewer_id,executor_id,following_id,series_id";
   const AG_STATUS = { open: "Em aberto", done: "Concluídas", cancel: "Canceladas", all: "Todas" };
   const AG_ATTRIB = { resp: "Responsáveis", env: "Envolvidos", criou: "Quem criou" };
   const AG_PERIOD = { next30: "Atrasadas e próximos 30 dias", today: "Hoje", week: "Esta semana", month: "Este mês", all: "Todas as datas", custom: "Escolher datas…" };
@@ -2894,6 +3859,7 @@
 
   const isoAdd = (iso, n) => { const d = new Date(iso + "T00:00:00"); d.setDate(d.getDate() + n); return toISODate(d); };
   const mondayOf = (iso) => toISODate(getMondayOfWeek(new Date(iso + "T00:00:00")));
+  const sundayOf = (iso) => isoAdd(iso, -new Date(iso + "T00:00:00").getDay());
   const monthStart = (iso) => iso.slice(0, 8) + "01";
   const monthEnd = (iso) => toISODate(new Date(Number(iso.slice(0, 4)), Number(iso.slice(5, 7)), 0));
   const actLast = (a) => (a.end_date && a.end_date > a.due_date ? a.end_date : a.due_date);
@@ -2908,7 +3874,7 @@
     const t = todayISO();
     if (ag.view === "day") return [ag.anchor, ag.anchor];
     if (ag.view === "week") { const m = mondayOf(ag.anchor); return [m, isoAdd(m, 6)]; }
-    if (ag.view === "month") return [mondayOf(monthStart(ag.anchor)), isoAdd(mondayOf(monthEnd(ag.anchor)), 6)];
+    if (ag.view === "month") return [sundayOf(monthStart(ag.anchor)), isoAdd(sundayOf(monthEnd(ag.anchor)), 6)];
     switch (ag.period) {
       case "today": return [t, t];
       case "week": { const m = mondayOf(t); return [m, isoAdd(m, 6)]; }
@@ -2988,7 +3954,7 @@
       if (ag.tag && !(a.tags || []).includes(ag.tag)) return false;
       if (sel) {
         let ok;
-        if (ag.attrib === "resp") ok = a.responsible_id ? sel.has(a.responsible_id) : sel.has("none");
+        if (ag.attrib === "resp") ok = (a.responsible_id ? sel.has(a.responsible_id) : sel.has("none")) || (!!a.following_id && sel.has(a.following_id));
         else if (ag.attrib === "env") ok = (a.participants || []).length ? a.participants.some((id) => sel.has(id)) : sel.has("none");
         else ok = a.created_by ? sel.has(a.created_by) : sel.has("none");
         if (!ok) return false;
@@ -3004,8 +3970,8 @@
   }
 
   function agAvatars(a) {
-    const uniq = [...new Set([a.responsible_id, ...(a.participants || [])].filter(Boolean))];
-    const av = uniq.slice(0, 3).map((id, i) => `<span class="ag-av ${i === 0 && id === a.responsible_id ? "is-resp" : ""}" title="${esc(personName(id) || "—")}${id === a.responsible_id ? " (responsável)" : ""}">${esc(initials(personName(id)) || "?")}</span>`).join("");
+    const uniq = [...new Set([a.responsible_id, a.following_id, ...(a.participants || [])].filter(Boolean))];
+    const av = uniq.slice(0, 3).map((id, i) => `<span class="ag-av ${i === 0 && id === a.responsible_id ? "is-resp" : ""}" title="${esc(personName(id) || "—")}${id === a.responsible_id ? " (responsável)" : id === a.following_id ? " (acompanhando)" : ""}">${esc(initials(personName(id)) || "?")}</span>`).join("");
     const more = uniq.length > 3 ? `<span class="ag-av">+${uniq.length - 3}</span>` : "";
     const lab = !a.responsible_id && a.responsible_label ? `<span class="text-xs text-brand-slate">${esc(a.responsible_label)}</span>` : "";
     return av + more + lab;
@@ -3046,15 +4012,16 @@
     const t = todayISO();
     const groups = [];
     const lateOn = ag.status === "open" && !opts?.single;
-    const pastAll = lateOn ? acts.filter((a) => a.due_date < t) : [];
-    const late = pastAll.filter(isOpenSt);
-    const doneOld = pastAll.filter((a) => !isOpenSt(a));
+    // Concluídas hoje (de qualquer data) ficam juntas no fim da lista, riscadas.
+    const doneAll = lateOn ? acts.filter((a) => !isOpenSt(a)) : [];
+    const live = lateOn ? acts.filter(isOpenSt) : acts;
+    const late = lateOn ? live.filter((a) => a.due_date < t) : [];
     if (late.length) groups.push({ head: `Atrasadas (${late.length})`, tone: "text-rose-700", items: late });
-    if (doneOld.length) groups.push({ head: `Concluídas hoje (${doneOld.length})`, tone: "text-emerald-700", items: doneOld });
-    const rest = lateOn ? acts.filter((a) => a.due_date >= t) : acts;
+    const rest = lateOn ? live.filter((a) => a.due_date >= t) : acts;
     const byDay = new Map();
     rest.forEach((a) => { if (!byDay.has(a.due_date)) byDay.set(a.due_date, []); byDay.get(a.due_date).push(a); });
     byDay.forEach((items, d) => groups.push({ head: dayHeading(d), tone: d === t ? "text-amber-700" : "text-brand-navy", items, hideHead: opts?.single }));
+    if (doneAll.length) groups.push({ head: `Concluídas hoje (${doneAll.length})`, tone: "text-emerald-700", items: doneAll });
     let left = ag.shown;
     let cut = false;
     const html = groups.map((g) => {
@@ -3075,7 +4042,9 @@
   function agChip(a) {
     const t = timeOf(a);
     const who = agWho(a);
-    return `<button type="button" data-ag-open="${a.id}" class="ag-chip ag-k-${a.kind} ${a.status === "concluida" || a.status === "cancelada" ? "is-done" : ""}" title="${esc(a.title)}">${t ? `<b>${esc(t)}</b> ` : ""}<span>${who ? esc(who) + " - " : ""}${esc(clip(a.title, 70))}</span></button>`;
+    const closed = a.status === "concluida" || a.status === "cancelada";
+    // <div> em vez de <button>: alguns navegadores não deixam arrastar botões.
+    return `<div role="button" tabindex="0" data-ag-open="${a.id}" ${closed ? "" : `draggable="true" data-ag-drag="${a.id}"`} class="ag-chip ag-k-${a.kind} ${closed ? "is-done" : ""}" title="${esc(a.title)}${closed ? "" : " (segure e arraste para outro dia)"}">${t ? `<b>${esc(t)}</b> ` : ""}<span>${who ? esc(who) + " - " : ""}${esc(clip(a.title, 70))}</span></div>`;
   }
 
   // Linha do painel do dia: mostra a atividade inteira (título, processo, responsável, observação e etiquetas).
@@ -3092,7 +4061,7 @@
     const who = [resp ? `Responsável: ${resp}` : "", others.length ? `Envolvidos: ${others.join(", ")}` : ""].filter(Boolean).join(" · ");
     const prio = a.priority ? `<span class="ag-prio ag-prio-${a.priority}">${esc(PRIORITIES[a.priority] || a.priority)}</span>` : "";
     const tags = (a.tags || []).map((x) => `<span class="ag-tag">${esc(x)}</span>`).join(" ");
-    return `<li class="ag-row ag-full ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}">
+    return `<li class="ag-row ag-full ${done || canc ? "is-done" : ""}" data-ag-open="${a.id}" ${done || canc ? "" : `draggable="true" data-ag-drag="${a.id}" title="Segure e arraste para outro dia do calendário"`}>
       <button type="button" data-ag-done="${a.id}" class="md-ck ${done ? "is-checked" : ""}" ${canc ? "disabled" : ""} aria-label="${done ? "Reabrir" : "Marcar como concluída"}" title="${canc ? "Cancelada" : done ? "Concluída. Clique para reabrir" : "Marcar como concluída"}"></button>
       <div class="min-w-0">
         <p class="text-xs text-brand-slate">${actBadge(a.kind)} ${esc(when + span)} ${prio}${canc ? ` <span class="ag-tag">Cancelada</span>` : ""}${done ? ` <span class="ag-tag ag-tag-done">Concluída</span>` : ""}</p>
@@ -3124,7 +4093,7 @@
     const [from, to] = agRange();
     const t = todayISO();
     const cur = ag.anchor.slice(0, 7);
-    const head = ["seg", "ter", "qua", "qui", "sex", "sáb", "dom"].map((w) => `<div class="ag-wd">${w}</div>`).join("");
+    const head = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"].map((w) => `<div class="ag-wd">${w}</div>`).join("");
     let cells = "";
     for (let d = from; d <= to; d = isoAdd(d, 1)) {
       const list = acts.filter((a) => onDay(a, d)).sort(dayCmp);
@@ -3176,7 +4145,7 @@
     const respPop = ag.pop === "resp" ? `<div class="ag-pop">
         <p class="text-xs text-brand-slate mb-1">Mostrar atividades por</p>
         <div class="flex flex-wrap gap-x-3 mb-2">${Object.entries(AG_ATTRIB).map(([k, l]) => `<label class="text-sm text-brand-navy flex items-center gap-1"><input type="radio" name="ag-attrib" data-ag-attrib="${k}" ${ag.attrib === k ? "checked" : ""} />${l}</label>`).join("")}</div>
-        <div class="flex gap-2 mb-2"><button type="button" data-ag-people="me" class="md-chip">Só eu</button><button type="button" data-ag-people="all" class="md-chip">Todo o escritório</button></div>
+        <div class="flex gap-2 mb-2"><button type="button" data-ag-people="me" class="md-chip">Só eu</button><button type="button" data-ag-people="all" class="md-chip">Marcar todos</button><button type="button" data-ag-people="none" class="md-chip">Desmarcar todos</button></div>
         <div class="max-h-56 overflow-y-auto border-t border-slate-100 pt-2">${peopleHtml}</div></div>` : "";
     const typePop = ag.pop === "type" ? `<div class="ag-pop">
         <p class="text-xs text-brand-slate mb-1">Tipo</p>
@@ -3295,6 +4264,23 @@
     openActDetails(a, { ctx: "agenda", after: agReload, backTo: "agenda", procTitle: p?.title || a.context_label || "", toggle: agToggle, getAct: () => agFind(id) || a });
   }
 
+  // Abre uma atividade direto pelo endereço (#atividade/ID), usado no botão dos e-mails de designação.
+  async function openActivityById(id) {
+    const n = Number(id);
+    if (!Number.isInteger(n) || n <= 0) return false;
+    const { data: a, error } = await db.from("process_activities").select("*").eq("id", n).maybeSingle();
+    if (error) { alert("Não foi possível abrir a atividade: " + (error.message || error)); return false; }
+    if (!a) { alert("Essa atividade não foi encontrada. Ela pode ter sido apagada."); return false; }
+    try { await ensurePeople(); } catch (e) { /* segue sem a lista de pessoas */ }
+    let procTitle = a.context_label || "";
+    if (a.process_id) {
+      const { data: p } = await db.from("processes").select("title").eq("id", a.process_id).maybeSingle();
+      if (p && p.title) procTitle = p.title;
+    }
+    openActDetails(a, { ctx: "agenda", after: () => renderMeuDia(), backTo: "home", procTitle, toggle: null, getAct: () => a });
+    return true;
+  }
+
   async function agNew(kind, date) {
     try { await ensurePeople(); } catch (e) { return alert("Não foi possível abrir o formulário: " + (e.message || e)); }
     await openPicker(kind, {
@@ -3334,7 +4320,83 @@
     else { const d = new Date(Number(ag.anchor.slice(0, 4)), Number(ag.anchor.slice(5, 7)) - 1 + dir, 1); ag.anchor = toISODate(d); }
   }
 
+  // Arrastar uma atividade para outro dia (semana e mês). Mantém horário e duração; só muda a data.
+  const daysBetween = (a, b) => Math.round((new Date(b + "T00:00:00") - new Date(a + "T00:00:00")) / 86400000);
+
+  async function agMove(id, from, to) {
+    const a = agFind(id);
+    if (!a || !to || a.status === "concluida" || a.status === "cancelada") return;
+    const delta = daysBetween(from || a.due_date, to);
+    if (!delta) return;
+    const newDue = isoAdd(a.due_date, delta);
+    const newEnd = a.end_date ? isoAdd(a.end_date, delta) : null;
+    if (a.kind === "prazo" || a.kind === "audiencia") {
+      const nome = a.kind === "prazo" ? "o prazo" : "a audiência";
+      if (!confirm(`Mover ${nome} "${a.title}" de ${formatDateBR(a.due_date)} para ${formatDateBR(newDue)}?`)) return;
+    }
+    const old = { due_date: a.due_date, end_date: a.end_date };
+    const apply = (v) => [...ag.acts, ...ag.sumActs].filter((x) => x.id === id).forEach((x) => Object.assign(x, v));
+    apply({ due_date: newDue, end_date: newEnd });
+    ag.selDay = to;
+    agPaintBody();
+    try {
+      const { data, error } = await db.from("process_activities").update({ due_date: newDue, end_date: newEnd }).eq("id", id).in("status", ["a_fazer", "em_andamento"]).select("id");
+      if (error) throw error;
+      if (!data || !data.length) throw new Error("não foi possível alterar esta atividade (sem permissão ou ela já foi concluída)");
+      try { flash(`Atividade movida para ${formatDateBR(newDue).slice(0, 5)}.`); } catch (_) {}
+      agLoadSummary().then(agPaintSummary).catch(() => {});
+      if (ag.sumOpen) agLoadSumList().then(agPaintSummary).catch(() => {});
+    } catch (e) {
+      apply(old);
+      agPaintBody();
+      alert("Não foi possível mover a atividade: " + (e.message || e));
+    }
+  }
+
+  function agClearDrop(root) { root.querySelectorAll(".is-drop").forEach((n) => n.classList.remove("is-drop")); }
+
+  function wireAgendaDrag(root) {
+    const dayBox = (el) => el?.closest?.(".ag-cell, .ag-col");
+    root.addEventListener("dragstart", (e) => {
+      const el = e.target.closest?.("[data-ag-drag]");
+      if (!el) return;
+      const box = dayBox(el);
+      ag.drag = { id: Number(el.dataset.agDrag), from: box?.dataset.agDay || ag.selDay || null };
+      e.dataTransfer.effectAllowed = "move";
+      try { e.dataTransfer.setData("text/plain", String(ag.drag.id)); } catch (_) {}
+      el.classList.add("is-dragging");
+    });
+    root.addEventListener("dragover", (e) => {
+      if (!ag.drag) return;
+      const box = dayBox(e.target);
+      if (!box) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = "move";
+      if (!box.classList.contains("is-drop")) { agClearDrop(root); box.classList.add("is-drop"); }
+    });
+    root.addEventListener("drop", (e) => {
+      if (!ag.drag) return;
+      const box = dayBox(e.target);
+      const d = ag.drag;
+      ag.drag = null;
+      agClearDrop(root);
+      if (!box) return;
+      e.preventDefault();
+      agMove(d.id, d.from, box.dataset.agDay);
+    });
+    root.addEventListener("dragend", () => {
+      ag.drag = null;
+      agClearDrop(root);
+      root.querySelectorAll(".is-dragging").forEach((n) => n.classList.remove("is-dragging"));
+    });
+    // Como o chip agora é um <div>, Enter/Espaço também abrem a atividade.
+    root.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && e.target.matches?.(".ag-chip[data-ag-open]")) { e.preventDefault(); agOpen(Number(e.target.dataset.agOpen)); }
+    });
+  }
+
   function wireAgenda(root) {
+    wireAgendaDrag(root);
     root.addEventListener("click", (e) => {
       const t = e.target;
       const nm = $("ag-new-menu");
@@ -3365,7 +4427,7 @@
       const pp = t.closest("[data-ag-pop]");
       if (pp) { ag.pop = ag.pop === pp.dataset.agPop ? null : pp.dataset.agPop; return agPaintToolbar(); }
       const pe = t.closest("[data-ag-people]");
-      if (pe) { ag.people = pe.dataset.agPeople === "all" ? null : new Set(currentUser?.id ? [currentUser.id] : []); agPaintToolbar(); return agPaintBody(); }
+      if (pe) { const w = pe.dataset.agPeople; ag.people = w === "all" ? null : w === "none" ? new Set() : new Set(currentUser?.id ? [currentUser.id] : []); agPaintToolbar(); return agPaintBody(); }
       if (t.closest("[data-ag-more]")) { ag.shown += 150; return agPaintBody(); }
     });
     root.addEventListener("change", (e) => {
@@ -3471,7 +4533,15 @@
       openIds.length ? fetchAll(() => db.from("process_activities").select(KB_COLS).in("kanban_column_id", openIds).neq("status", "cancelada").order("due_date").order("id")) : [],
       doneIds.length ? fetchAll(() => db.from("process_activities").select(KB_COLS).in("kanban_column_id", doneIds).gte("completed_at", since).order("due_date").order("id")) : [],
     ]);
-    const acts = [...open, ...done];
+    // Tarefa recorrente: no quadro aparece só a próxima aberta de cada série (as outras entram quando ela for concluída).
+    const seenSeries = new Set();
+    const openShown = open.filter((a) => {
+      if (!a.series_id || a.status === "concluida") return true;
+      if (seenSeries.has(a.series_id)) return false;
+      seenSeries.add(a.series_id);
+      return true;
+    });
+    const acts = [...openShown, ...done];
     const missing = [...new Set(acts.map((a) => a.process_id).filter((id) => id != null && !ag.procs.has(id)))];
     if (missing.length) (await procTitles(missing)).forEach((p, id) => ag.procs.set(id, p));
     kb.acts = acts;
@@ -3483,7 +4553,7 @@
     if (kb.person) {
       const me = kb.person === "me" ? currentUser?.id : kb.person;
       if (kb.person === "none") { if (a.responsible_id || (a.participants || []).length) return false; }
-      else if (a.responsible_id !== me && !(a.participants || []).includes(me)) return false;
+      else if (a.responsible_id !== me && a.following_id !== me && !(a.participants || []).includes(me)) return false;
     }
     const words = norm(kb.q).split(/\s+/).filter(Boolean);
     if (words.length) {
@@ -3632,8 +4702,8 @@
     if (!a || (a.kanban_column_id || null) === colId) return;
     const wasDone = a.status === "concluida";
     try {
-      const { data, error } = await db.from("process_activities").update({ kanban_column_id: colId }).eq("id", id).select(KB_COLS).single();
-      if (error) throw error;
+      const data = await moveCard(id, colId, a);
+      if (!data) { kbPaintBoard(); return; } // desistiu de escolher o revisor: o cartão fica onde estava
       kbApply(a, data);
       if (data.status === "concluida" && !wasDone) await logCompletion(data, data.process_id).catch(() => {});
       kbPaintBoard();
@@ -3755,9 +4825,127 @@
     await kbReload();
   }
 
+  // --------------------------------------------------------------------------
+  // Cronômetro no topo: começa a contar na hora; processo/caso/cliente é escolhido ao parar
+  // --------------------------------------------------------------------------
+  const tmr = { uid: null, row: null, loaded: false, busy: false, shown: "" };
+  const tmrSlot = () => $("timer-slot");
+  const tmrElapsed = () => {
+    if (!tmr.row) return 0;
+    const end = tmr.row.stopped_at ? new Date(tmr.row.stopped_at).getTime() : Date.now();
+    return Math.max(0, end - new Date(tmr.row.started_at).getTime());
+  };
+  const tmrFmt = (ms) => {
+    const s = Math.floor(ms / 1000);
+    return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  };
+
+  function tmrRender() {
+    const slot = tmrSlot();
+    if (!slot) return;
+    if (!currentUser?.id || !tmr.loaded) { slot.innerHTML = ""; tmr.shown = ""; return; }
+    const state = !tmr.row ? "idle" : tmr.row.stopped_at ? "paused" : "run";
+    if (state === tmr.shown) { const t = slot.querySelector("[data-tmr-time]"); if (t) t.textContent = tmrFmt(tmrElapsed()); return; }
+    tmr.shown = state;
+    if (state === "idle") {
+      slot.innerHTML = `<button type="button" data-tmr="start" class="tmr-btn" title="Começa a contar o tempo agora; você escolhe o processo ou cliente ao parar"><span class="tmr-long">Iniciar cronômetro</span><span class="tmr-short">Cronômetro</span></button>`;
+    } else if (state === "run") {
+      slot.innerHTML = `<span class="tmr-run"><span class="tmr-dot" aria-hidden="true"></span><span class="tmr-time" data-tmr-time>${tmrFmt(tmrElapsed())}</span><button type="button" data-tmr="stop" class="tmr-stop">Parar</button></span>`;
+    } else {
+      slot.innerHTML = `<span class="tmr-run"><span class="tmr-dot is-paused" aria-hidden="true"></span><span class="tmr-time" data-tmr-time>${tmrFmt(tmrElapsed())}</span><button type="button" data-tmr="log" class="tmr-stop">Lançar</button><button type="button" data-tmr="discard" class="tmr-link">Descartar</button></span>`;
+    }
+  }
+
+  async function tmrLoad() {
+    const uid = currentUser?.id || null;
+    tmr.uid = uid;
+    if (!uid) { tmr.row = null; tmr.loaded = false; tmrRender(); return; }
+    try {
+      const { data, error } = await db.from("timesheet_timers").select("started_at,stopped_at").eq("user_id", uid).maybeSingle();
+      if (error) throw error;
+      if (tmr.uid !== uid) return;
+      tmr.row = data || null;
+      tmr.loaded = true;
+    } catch (_) {
+      tmr.row = null; tmr.loaded = false; // sem a tabela ou sem rede: o botão fica escondido
+    }
+    tmr.shown = "";
+    tmrRender();
+  }
+
+  async function tmrStart() {
+    if (tmr.busy || !currentUser?.id) return;
+    tmr.busy = true;
+    try {
+      const { data, error } = await db.from("timesheet_timers").insert({ user_id: currentUser.id, started_at: new Date().toISOString() }).select("started_at,stopped_at").single();
+      if (error) { if (error.code === "23505") { await tmrLoad(); return; } throw error; }
+      tmr.row = data; tmr.shown = ""; tmrRender();
+    } catch (e) {
+      try { flash("Não foi possível iniciar o cronômetro: " + (e.message || e)); } catch (_) { alert("Não foi possível iniciar o cronômetro."); }
+    } finally { tmr.busy = false; }
+  }
+
+  function tmrOpenModal() {
+    if (!tmr.row) return;
+    const ms = tmrElapsed();
+    let mins = Math.max(1, Math.round(ms / 60000));
+    let note = "";
+    if (mins > 1440) { mins = 1440; note = "O cronômetro passou de 24 horas; a duração foi limitada a 24:00. Ajuste se precisar."; }
+    openTsModal({ timer: { date: toISODate(new Date(tmr.row.started_at)), dur: `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, "0")}`, note } });
+  }
+
+  async function tmrStop() {
+    if (tmr.busy || !tmr.row) return;
+    if (tmr.row.stopped_at) return tmrOpenModal();
+    tmr.busy = true;
+    try {
+      const stoppedAt = new Date().toISOString();
+      const { data, error } = await db.from("timesheet_timers").update({ stopped_at: stoppedAt }).eq("user_id", currentUser.id).is("stopped_at", null).select("started_at,stopped_at");
+      if (error) throw error;
+      if (data && data[0]) tmr.row = data[0]; else await tmrLoad();
+      tmr.shown = ""; tmrRender();
+    } catch (e) {
+      tmr.busy = false;
+      try { flash("Não foi possível parar o cronômetro: " + (e.message || e)); } catch (_) { alert("Não foi possível parar o cronômetro."); }
+      return;
+    }
+    tmr.busy = false;
+    tmrOpenModal();
+  }
+
+  async function tmrDelete() {
+    try { await db.from("timesheet_timers").delete().eq("user_id", currentUser.id); } catch (_) {}
+    tmr.row = null; tmr.shown = ""; tmrRender();
+  }
+  function tmrClear() { tmrDelete(); }
+
+  async function tmrDiscard() {
+    if (!confirm("Descartar este cronômetro? O tempo contado será perdido.")) return;
+    await tmrDelete();
+  }
+
+  function tmrWire() {
+    document.addEventListener("click", (e) => {
+      const b = e.target.closest?.("[data-tmr]");
+      if (!b) return;
+      const a = b.dataset.tmr;
+      if (a === "start") tmrStart();
+      else if (a === "stop") tmrStop();
+      else if (a === "log") tmrOpenModal();
+      else if (a === "discard") tmrDiscard();
+    });
+    setInterval(() => {
+      if ((currentUser?.id || null) !== tmr.uid) { tmrLoad(); return; }
+      if (tmr.row) tmrRender();
+    }, 1000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden && currentUser?.id) tmrLoad(); });
+  }
+  tmrWire();
+
   window.renderKanban = renderKanban;
 
   window.renderAgenda = renderAgenda;
   window.renderMeuDia = renderMeuDia;
+  window.openActivityById = openActivityById;
   window.renderTimesheet = renderTimesheet;
 })();
