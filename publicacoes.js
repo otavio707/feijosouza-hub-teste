@@ -547,9 +547,10 @@
       const d = r.data || {};
       if (d.ok === false) throw new Error(d.error || "a busca não retornou");
       const n = d.created ?? d.new_count ?? d.inserted ?? 0;
-      // As antigas (mais de 14 dias, sem advogado ligado) viram "Histórico": ficam só dentro do processo, fora da fila.
+      // As encontradas sem advogado ligado e com mais de 3 dias viram "Histórico": ficam só dentro do processo, fora da fila.
+      // As dos últimos 3 dias continuam na fila, porque a busca automática das 08h e das 17h as traria de qualquer jeito.
       const flt = dg.length >= 15 ? `process_id.eq.${p.id},process_number.eq.${dg}` : `process_id.eq.${p.id}`;
-      const cut = new Date(); cut.setDate(cut.getDate() - 14);
+      const cut = new Date(); cut.setDate(cut.getDate() - 3);
       const cutISO = cut.toISOString().slice(0, 10);
       const fresh = await sb.from("publications").select("id,available_on,all_lawyers:publication_lawyers(lawyer_id)").eq("status", "nao_tratada").gte("first_seen_at", start).or(flt);
       if (fresh.error) throw fresh.error;
